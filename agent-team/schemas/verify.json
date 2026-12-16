@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentTeamVerifyResult",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "verdict",
+    "summary",
+    "checked_issues",
+    "new_issues",
+    "unchecked_items"
+  ],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["all_verified", "rework_needed", "blocked"]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "checked_issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "issue_id",
+          "result",
+          "evidence",
+          "remaining_risk"
+        ],
+        "properties": {
+          "issue_id": { "type": "string" },
+          "result": {
+            "type": "string",
+            "enum": ["verified_fixed", "still_broken", "partially_fixed", "regressed", "cannot_verify"]
+          },
+          "evidence": { "type": "string" },
+          "remaining_risk": { "type": "string" }
+        }
+      }
+    },
+    "new_issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "title",
+          "category",
+          "severity",
+          "scope_level",
+          "file",
+          "line",
+          "symbol",
+          "ac_id",
+          "trigger",
+          "actual",
+          "expected",
+          "evidence",
+          "evidence_type",
+          "root_cause",
+          "caused_by_fix",
+          "violates_ac",
+          "blocks_core_flow",
+          "suggested_owner"
+        ],
+        "properties": {
+          "title": { "type": "string" },
+          "category": {
+            "type": "string",
+            "enum": [
+              "new_defect",
+              "missing_requirement",
+              "regression",
+              "legacy_issue",
+              "optimization",
+              "needs_confirmation"
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["P0", "P1", "P2", "P3"]
+          },
+          "scope_level": {
+            "type": "string",
+            "enum": ["L1", "L2", "L3", "L4"]
+          },
+          "file": { "type": "string" },
+          "line": { "type": "integer" },
+          "symbol": { "type": "string" },
+          "ac_id": { "type": "string" },
+          "trigger": { "type": "string" },
+          "actual": { "type": "string" },
+          "expected": { "type": "string" },
+          "evidence": { "type": "string" },
+          "evidence_type": {
+            "type": "string",
+            "enum": ["verified_code", "repro_test", "runtime_log", "inferred"]
+          },
+          "root_cause": { "type": "string" },
+          "caused_by_fix": { "type": "boolean" },
+          "violates_ac": { "type": "boolean" },
+          "blocks_core_flow": { "type": "boolean" },
+          "suggested_owner": {
+            "type": "string",
+            "enum": ["FE", "BE", "PM", "UNASSIGNED"]
+          }
+        }
+      }
+    },
+    "unchecked_items": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

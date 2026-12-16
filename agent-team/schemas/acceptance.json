@@ -1,0 +1,131 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentTeamAcceptanceResult",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "verdict",
+    "summary",
+    "ac_results",
+    "requested_evidence",
+    "issues",
+    "residual_risks"
+  ],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["accepted", "rejected", "needs_more_evidence", "blocked"]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "ac_results": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ac_id",
+          "implemented",
+          "runtime_verified",
+          "status",
+          "evidence_refs",
+          "notes"
+        ],
+        "properties": {
+          "ac_id": { "type": "string" },
+          "implemented": {
+            "type": "string",
+            "enum": ["yes", "partial", "no", "unknown"]
+          },
+          "runtime_verified": {
+            "type": "string",
+            "enum": ["verified", "failed", "not_executed"]
+          },
+          "status": {
+            "type": "string",
+            "enum": ["passed", "failed", "unverified", "blocked"]
+          },
+          "evidence_refs": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "notes": { "type": "string" }
+        }
+      }
+    },
+    "requested_evidence": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "title",
+          "category",
+          "severity",
+          "scope_level",
+          "file",
+          "line",
+          "symbol",
+          "ac_id",
+          "trigger",
+          "actual",
+          "expected",
+          "evidence",
+          "evidence_type",
+          "root_cause",
+          "suggested_owner",
+          "blocks_delivery"
+        ],
+        "properties": {
+          "title": { "type": "string" },
+          "category": {
+            "type": "string",
+            "enum": [
+              "new_defect",
+              "missing_requirement",
+              "regression",
+              "legacy_issue",
+              "optimization",
+              "needs_confirmation"
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["P0", "P1", "P2", "P3"]
+          },
+          "scope_level": {
+            "type": "string",
+            "enum": ["L1", "L2", "L3", "L4"]
+          },
+          "file": { "type": "string" },
+          "line": { "type": "integer" },
+          "symbol": { "type": "string" },
+          "ac_id": { "type": "string" },
+          "trigger": { "type": "string" },
+          "actual": { "type": "string" },
+          "expected": { "type": "string" },
+          "evidence": { "type": "string" },
+          "evidence_type": {
+            "type": "string",
+            "enum": ["verified_code", "repro_test", "runtime_log", "inferred"]
+          },
+          "root_cause": { "type": "string" },
+          "suggested_owner": {
+            "type": "string",
+            "enum": ["FE", "BE", "PM", "UNASSIGNED"]
+          },
+          "blocks_delivery": { "type": "boolean" }
+        }
+      }
+    },
+    "residual_risks": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}
