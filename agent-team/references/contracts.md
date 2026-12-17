@@ -18,3 +18,4 @@
 ```
 
 - 确定性完成门禁会自动检查 `contract.adopted_by`：只要任一参与角色的采用版本落后于当前有效契约版本，系统拒绝标记任务完成。
+- **模式升档与契约版本的关系**：执行 `task upgrade-mode`（如 `light → standard` 或 `light → full`）时，仅递增 `mode_version` 并收紧 `contract.required` 与 `contract.required_roles`，不会自动递增 `contract.version`；仅当接口契约内容实际变更时，才通过 `task contract` 升级契约版本。

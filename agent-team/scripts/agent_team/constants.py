@@ -19,6 +19,8 @@ ENV_DATA = "AGENT_TEAM_DATA"
 ENV_TIMEOUT = "AGENT_TEAM_TIMEOUT"
 ENV_RETRY_COOLDOWN = "AGENT_TEAM_RETRY_COOLDOWN"
 ENV_HEARTBEAT = "AGENT_TEAM_HEARTBEAT"
+ENV_SNAPSHOT_IGNORE_DIRS = "AGENT_TEAM_SNAPSHOT_IGNORE_DIRS"
+ENV_SNAPSHOT_IGNORE_GLOBS = "AGENT_TEAM_SNAPSHOT_IGNORE_GLOBS"
 RECURSION_MARK = "AGENT_TEAM_ACTIVE"
 
 DEFAULT_CONFIG_PATH = os.path.expanduser("~/.config/agent-team/config.json")
@@ -29,6 +31,11 @@ DEFAULT_RETRY_COOLDOWN_SECONDS = 300.0
 DEFAULT_HEARTBEAT_SECONDS = 60.0
 DEFAULT_REVIEW_VERIFY_BUDGET = 2
 DEFAULT_MAX_PARALLEL = 3
+SNAPSHOT_SCHEMA_VERSION = 2
+LARGE_IGNORED_WARN_BYTES = 10_000_000
+AUDIT_EXTERNALIZE_MAX_ENTRIES = 2_000
+AUDIT_EXTERNALIZE_MAX_BYTES = 524_288
+AUDIT_EXTERNALIZE_MAX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
 
 MAX_INLINE_DIFF_BYTES = 60_000
 MAX_CLI_PROMPT_BYTES = 20_000 if os.name == "nt" else 100_000
@@ -109,10 +116,27 @@ SENSITIVE_FILE_GLOBS: tuple[str, ...] = (
     "*secrets*.yml",
 )
 
+PROTECTED_AUDIT_FILE_GLOBS: tuple[str, ...] = (
+    *SENSITIVE_FILE_GLOBS,
+    "local.config",
+    "*.secret",
+    "*.secrets",
+    "application-local.yml",
+    "application-local.yaml",
+    "application-local.properties",
+    "application-dev.yml",
+    "application-dev.yaml",
+    "application-dev.properties",
+)
+
 VALID_KINDS: tuple[str, ...] = ("codex", "claude", "agy", "zcode", "openclaw", "acp", "native")
 VALID_ACCESS: tuple[str, ...] = ("read", "write")
 VALID_EFFORTS: tuple[str, ...] = ("", "none", "low", "medium", "high", "xhigh", "max")
 VALID_MODES: tuple[str, ...] = ("light", "standard", "full")
+VALID_MODE_POLICIES = ("auto", *VALID_MODES)
+MODE_RANK = {"light": 1, "standard": 2, "full": 3}
+CALLER_MODE_SOURCES = ("explicit", "pm_auto")
+MODE_SOURCES = (*CALLER_MODE_SOURCES, "config", "fallback")
 VALID_LENSES: tuple[str, ...] = ("tech", "product", "cross", "business", "prototype")
 VALID_ROLES: tuple[str, ...] = ("PM", "FE", "BE", "PR", "TR", "QA")
 VALID_SCENES: tuple[str, ...] = ("ask", "plan", "implement", "review", "verify", "accept")

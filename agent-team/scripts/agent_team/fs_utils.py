@@ -241,12 +241,17 @@ def copy_file_atomic(src: str, dst: str, *, before_replace: Callable[[str], None
 
 def write_text_atomic(path: str, content: str) -> None:
     """Write UTF-8 (no BOM) text atomically with Windows replace retries."""
+    write_bytes_atomic(path, content.encode("utf-8"))
+
+
+def write_bytes_atomic(path: str, payload: bytes) -> None:
+    """Write raw bytes atomically with fsync and Windows replace retries."""
     folder = os.path.dirname(path) or "."
     os.makedirs(folder, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=".team-tmp-", suffix=".tmp", dir=folder)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            f.write(content)
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
             f.flush()
             os.fsync(f.fileno())
         for attempt in range(8):

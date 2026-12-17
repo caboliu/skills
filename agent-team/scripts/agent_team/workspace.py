@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import difflib
+import fnmatch
+import gzip
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -11,10 +14,22 @@ import subprocess
 import stat
 import tempfile
 import uuid
+from collections import Counter
 from typing import Any
 
-from .constants import VALID_ROLES
-from .errors import TeamError
+from .config import config_path
+from .constants import (
+    AUDIT_EXTERNALIZE_MAX_BYTES,
+    AUDIT_EXTERNALIZE_MAX_ENTRIES,
+    AUDIT_EXTERNALIZE_MAX_UNCOMPRESSED_BYTES,
+    ENV_SNAPSHOT_IGNORE_DIRS,
+    ENV_SNAPSHOT_IGNORE_GLOBS,
+    LARGE_IGNORED_WARN_BYTES,
+    PROTECTED_AUDIT_FILE_GLOBS,
+    SNAPSHOT_SCHEMA_VERSION,
+    VALID_ROLES,
+)
+from .errors import TeamError, say
 from .fs_utils import (
     copy_file_atomic,
     is_junction,
@@ -26,20 +41,87 @@ from .fs_utils import (
     redact_secrets,
     rmtree_safe,
     utc_now_iso,
+    write_bytes_atomic,
     write_json_atomic,
 )
 
 WORKTREE_META_FILE = ".agent-team-worktree.json"
 RUNTIME_DIR_NAME = ".agent-team-runtime"
-IGNORED_WALK_DIRS = frozenset(
+NON_GIT_WALK_EXCLUDED_DIRS = frozenset(
     {".git", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache", RUNTIME_DIR_NAME}
 )
+# Backward-compatible alias for non-Git os.walk exclusion
+IGNORED_WALK_DIRS = NON_GIT_WALK_EXCLUDED_DIRS
+
+# High-certainty build/cache directories safe to skip even during worktree cleanup checks (mode="cleanup")
+CLEANUP_SAFE_GIT_IGNORED_DIRS = frozenset(
+    {
+        *NON_GIT_WALK_EXCLUDED_DIRS,
+        "target",
+        "dist",
+        "unpackage",
+        "coverage",
+        "htmlcov",
+        ".gradle",
+        ".next",
+        ".nuxt",
+        ".vite",
+        ".turbo",
+        ".cache",
+        ".parcel-cache",
+        ".output",
+        ".svelte-kit",
+        ".angular",
+        ".nyc_output",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".eggs",
+        ".tmp",
+    }
+)
+
+# Default Git `!!` ignored directories for run audit & completion gate checks (NEVER applied to tracked or `??` files)
+DEFAULT_GIT_IGNORED_DIRS = frozenset(
+    {
+        *CLEANUP_SAFE_GIT_IGNORED_DIRS,
+        "build",
+        "out",
+        "runtime",
+        "logs",
+        "log",
+        ".idea",
+    }
+)
+
+# Default Git `!!` ignored file globs (NEVER applied to tracked, `??`, or protected audit config files)
+DEFAULT_GIT_IGNORED_GLOBS: tuple[str, ...] = (
+    "*.log",
+    "*.pid",
+    "*.class",
+    "*.pyc",
+    "*.pyo",
+    "*.tsbuildinfo",
+    "*.hprof",
+    "*.swp",
+    "*.swo",
+    ".DS_Store",
+    "Thumbs.db",
+)
+
+_CATCHALL_GLOBS = frozenset({"*", "**", "**/*", "**/**", "*/**", "?", ".", "./*", "./**"})
+_IGNORED_INDEX_FILE_CAP = 2_000
 MAX_BASELINE_COPY_BYTES = 2_000_000
 
 
-def _git(folder: str, *args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
+def _git(
+    folder: str,
+    *args: str,
+    check: bool = False,
+    input_text: str | None = None,
+) -> subprocess.CompletedProcess[str]:
     cmd = ["git", "--no-optional-locks", "-C", folder, "-c", "core.quotePath=false", *args]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    proc = subprocess.run(cmd, input=input_text, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if check and proc.returncode != 0:
         raise TeamError(f"git {' '.join(args)} 失败：{proc.stderr.strip()[:300]}", 1)
     return proc
@@ -109,17 +191,284 @@ def resolve_project_context(
     return real_exec, explicit_task_id, None
 
 
-def snapshot(folder: str) -> dict[str, Any]:
-    """Capture HEAD, branch, and changed/untracked file stats relative to `folder` (works inside Git subdirectories)."""
-    real_folder = os.path.realpath(folder)
+def is_protected_audit_path(rel_path: str) -> bool:
+    """Return True if a relative path is a protected config/secret file that must never be skipped by file globs."""
+    norm = rel_path.replace("\\", "/").removeprefix("./")
+    base = os.path.basename(norm)
+    if base.lower() in (".env.example", ".env.sample", ".env.template"):
+        return False
+    base_l = base.lower()
+    norm_l = norm.lower()
+    for pat in PROTECTED_AUDIT_FILE_GLOBS:
+        pat_l = pat.lower()
+        if fnmatch.fnmatch(base_l, pat_l) or fnmatch.fnmatch(norm_l, pat_l):
+            return True
+    return False
 
-    def stat_entry(rel: str) -> dict[str, Any] | None:
+
+def _validate_ignore_dir(item: Any) -> str:
+    if not isinstance(item, str):
+        raise TeamError(f"snapshot_ignore_dirs 元素必须为字符串：{item!r}", 1)
+    cleaned = item.strip()
+    if (
+        not cleaned
+        or "\x00" in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or cleaned in (".", "..")
+        or any(ch in cleaned for ch in "*?[]")
+    ):
+        raise TeamError(f"snapshot_ignore_dirs 包含非法目录名（仅允许单个目录段，不含路径分隔符或通配符）：{item!r}", 1)
+    return cleaned
+
+
+def _validate_ignore_glob(item: Any) -> str:
+    if not isinstance(item, str):
+        raise TeamError(f"snapshot_ignore_globs 元素必须为字符串：{item!r}", 1)
+    cleaned = item.strip().replace("\\", "/")
+    if not cleaned or "\x00" in cleaned:
+        raise TeamError(f"snapshot_ignore_globs 包含空值或非法字符：{item!r}", 1)
+    if os.path.isabs(cleaned) or cleaned.startswith("/") or (len(cleaned) >= 2 and cleaned[1] == ":"):
+        raise TeamError(f"snapshot_ignore_globs 禁止使用绝对路径或盘符：{item!r}", 1)
+    stripped = cleaned.removeprefix("./")
+    parts = [p for p in stripped.split("/") if p]
+    if ".." in parts:
+        raise TeamError(f"snapshot_ignore_globs 禁止包含父目录遍历 '..'：{item!r}", 1)
+    norm_check = stripped.rstrip("/")
+    if not norm_check or norm_check in _CATCHALL_GLOBS or stripped in _CATCHALL_GLOBS:
+        raise TeamError(f"snapshot_ignore_globs 禁止配置全量豁免通配符：{item!r}", 1)
+    return cleaned
+
+
+def _parse_env_ignore_list(env_name: str) -> list[str]:
+    raw = os.environ.get(env_name)
+    if not raw or not raw.strip():
+        return []
+    return [tok.strip() for tok in re.split(r"[,;]", raw) if tok.strip()]
+
+
+def load_custom_snapshot_ignores(folder: str | None = None) -> tuple[list[str], list[str]]:
+    """Load validated custom snapshot ignore dirs/globs from global config.json + env vars (never from target repo)."""
+    cfg_dirs: list[str] = []
+    cfg_globs: list[str] = []
+    cfg_p = config_path()
+    if os.path.isfile(cfg_p):
+        real_cfg = os.path.realpath(cfg_p)
+        in_target_repo = bool(folder and is_within_dir(real_cfg, os.path.realpath(folder)))
+        if in_target_repo:
+            say(f"安全警告：全局配置路径位于目标仓库内部（{cfg_p}），已忽略其中的自定义快照豁免规则。")
+        else:
+            raw = read_json(cfg_p, default={})
+            if not isinstance(raw, dict):
+                raise TeamError(f"配置文件必须是 JSON 对象：{cfg_p}", 1)
+            settings = raw.get("settings")
+            if settings is not None and not isinstance(settings, dict):
+                raise TeamError(f"配置文件 settings 必须是对象：{cfg_p}", 1)
+            settings = settings or {}
+            if "snapshot_ignore_dirs" in settings:
+                raw_dirs = settings["snapshot_ignore_dirs"]
+                if not isinstance(raw_dirs, list):
+                    raise TeamError("配置 settings.snapshot_ignore_dirs 必须是字符串数组（list[str]）", 1)
+                cfg_dirs = [_validate_ignore_dir(x) for x in raw_dirs]
+            if "snapshot_ignore_globs" in settings:
+                raw_globs = settings["snapshot_ignore_globs"]
+                if not isinstance(raw_globs, list):
+                    raise TeamError("配置 settings.snapshot_ignore_globs 必须是字符串数组（list[str]）", 1)
+                cfg_globs = [_validate_ignore_glob(x) for x in raw_globs]
+
+    env_dirs = [_validate_ignore_dir(x) for x in _parse_env_ignore_list(ENV_SNAPSHOT_IGNORE_DIRS)]
+    env_globs = [_validate_ignore_glob(x) for x in _parse_env_ignore_list(ENV_SNAPSHOT_IGNORE_GLOBS)]
+    return sorted(set(cfg_dirs) | set(env_dirs)), sorted(set(cfg_globs) | set(env_globs))
+
+
+def resolve_snapshot_policy(folder: str | None = None, *, mode: str = "run") -> dict[str, Any]:
+    """Resolve effective snapshot ignore policy for `mode` ('run' | 'gate' | 'cleanup')."""
+    if mode not in ("run", "gate", "cleanup"):
+        raise TeamError(f"非法的快照策略模式：{mode!r}", 1)
+    if mode == "cleanup":
+        dirs = sorted(CLEANUP_SAFE_GIT_IGNORED_DIRS)
+        globs = sorted(DEFAULT_GIT_IGNORED_GLOBS)
+    else:
+        custom_dirs, custom_globs = load_custom_snapshot_ignores(folder)
+        dirs = sorted(set(DEFAULT_GIT_IGNORED_DIRS) | set(custom_dirs))
+        globs = sorted(set(DEFAULT_GIT_IGNORED_GLOBS) | set(custom_globs))
+    return {
+        "version": SNAPSHOT_SCHEMA_VERSION,
+        "mode": mode,
+        "ignore_dirs": dirs,
+        "ignore_globs": globs,
+        "case_sensitive": os.name != "nt",
+    }
+
+
+def validate_snapshot_policy(policy: Any) -> dict[str, Any]:
+    """Validate and normalize a frozen snapshot policy loaded from prep.json or workspace metadata."""
+    if not isinstance(policy, dict):
+        raise TeamError("快照审计策略缺失或格式非法", 1)
+    mode = str(policy.get("mode") or "run")
+    if mode not in ("run", "gate", "cleanup"):
+        raise TeamError(f"快照审计策略 mode 非法：{mode!r}", 1)
+    raw_dirs = policy.get("ignore_dirs")
+    raw_globs = policy.get("ignore_globs")
+    if not isinstance(raw_dirs, list) or not isinstance(raw_globs, list):
+        raise TeamError("快照审计策略缺少有效的 ignore_dirs 或 ignore_globs 数组", 1)
+    dirs = sorted({_validate_ignore_dir(x) for x in raw_dirs})
+    globs = sorted({_validate_ignore_glob(x) for x in raw_globs})
+    case_sensitive = bool(policy.get("case_sensitive", os.name != "nt"))
+    return {
+        "version": int(policy.get("version") or SNAPSHOT_SCHEMA_VERSION),
+        "mode": mode,
+        "ignore_dirs": dirs,
+        "ignore_globs": globs,
+        "case_sensitive": case_sensitive,
+    }
+
+
+def policy_digest(policy: dict[str, Any]) -> str:
+    """Deterministic SHA-256 digest of a normalized snapshot policy."""
+    norm = validate_snapshot_policy(policy)
+    return hashlib.sha256(json.dumps(norm, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+class _CompiledIgnorePolicy:
+    """Precompiled directory-segment and glob matcher for Git `!!` paths."""
+
+    def __init__(self, policy: dict[str, Any]) -> None:
+        norm = validate_snapshot_policy(policy)
+        self.policy = norm
+        self.case_sensitive = norm["case_sensitive"]
+        self.dir_set = frozenset(d if self.case_sensitive else d.lower() for d in norm["ignore_dirs"])
+        self.file_globs: list[tuple[bool, re.Pattern[str]]] = []
+        self.dir_subtree_globs: list[re.Pattern[str]] = []
+        for pat in norm["ignore_globs"]:
+            p = pat.replace("\\", "/").strip().removeprefix("./")
+            if not p:
+                continue
+            if p.endswith("/"):
+                dir_pat = p.rstrip("/")
+                if dir_pat:
+                    self.dir_subtree_globs.append(_glob_to_regex(dir_pat, case_sensitive=self.case_sensitive))
+                self.file_globs.append((False, _glob_to_regex(p + "**", case_sensitive=self.case_sensitive)))
+            elif p.endswith("/**"):
+                dir_pat = p[:-3]
+                if dir_pat:
+                    self.dir_subtree_globs.append(_glob_to_regex(dir_pat, case_sensitive=self.case_sensitive))
+                self.file_globs.append((False, _glob_to_regex(p, case_sensitive=self.case_sensitive)))
+            else:
+                is_base = "/" not in p
+                self.file_globs.append((is_base, _glob_to_regex(p, case_sensitive=self.case_sensitive)))
+
+    def first_exempt_dir_prefix(self, rel: str, *, is_dir: bool) -> str | None:
+        norm = rel.replace("\\", "/").removeprefix("./").rstrip("/")
+        if not norm:
+            return None
+        parts = [p for p in norm.split("/") if p]
+        check_parts = parts if is_dir else parts[:-1]
+        for idx, seg in enumerate(check_parts):
+            key = seg if self.case_sensitive else seg.lower()
+            if key in self.dir_set:
+                return "/".join(parts[: idx + 1]) + "/"
+        return None
+
+    def is_exempt_dir(self, rel_dir: str) -> bool:
+        if self.first_exempt_dir_prefix(rel_dir, is_dir=True) is not None:
+            return True
+        clean = rel_dir.replace("\\", "/").removeprefix("./").rstrip("/")
+        return any(rx.match(clean) for rx in self.dir_subtree_globs)
+
+    def is_exempt_file(self, rel_file: str) -> bool:
+        if self.first_exempt_dir_prefix(rel_file, is_dir=False) is not None:
+            return True
+        if is_protected_audit_path(rel_file):
+            return False
+        norm = rel_file.replace("\\", "/").removeprefix("./")
+        base = os.path.basename(norm)
+        for is_base, rx in self.file_globs:
+            if rx.match(base if is_base else norm):
+                return True
+        return False
+
+
+def _git_status_porcelain(real_folder: str, ignored_mode: str) -> tuple[subprocess.CompletedProcess[str], str]:
+    proc = _git(real_folder, "status", "--porcelain", "-uall", f"--ignored={ignored_mode}", "-z", "--", ".")
+    if ignored_mode == "matching" and proc.returncode != 0:
+        err_l = (proc.stderr or "").lower()
+        if "ignored" in err_l and any(k in err_l for k in ("unsupported", "invalid", "unknown", "usage:")):
+            fallback = _git(real_folder, "status", "--porcelain", "-uall", "--ignored=traditional", "-z", "--", ".")
+            return fallback, "traditional"
+    return proc, ignored_mode
+
+
+def _finalize_ignored_index(raw_files: set[str], raw_dirs: set[str]) -> dict[str, list[str]]:
+    """Compact raw ignored files & collapsed dir prefixes into a bounded, deduplicated H1 protection index."""
+    # Remove redundant nested dirs already covered by a parent dir prefix
+    norm_dirs = sorted({d.replace("\\", "/").removeprefix("./").rstrip("/") + "/" for d in raw_dirs if d.strip("/")})
+    pruned_dirs: list[str] = []
+    for d in norm_dirs:
+        if any(d.startswith(p) for p in pruned_dirs):
+            continue
+        pruned_dirs.append(d)
+
+    pruned_files = sorted(
+        f for f in {p.replace("\\", "/").removeprefix("./") for p in raw_files if p}
+        if not any(f.startswith(d) for d in pruned_dirs)
+    )
+    # If an unconfigured repo still has thousands of scattered ignored files outside exempt dirs,
+    # roll up the noisiest parent directories into `dirs` to keep state.json compact without losing H1 protection.
+    if len(pruned_files) > _IGNORED_INDEX_FILE_CAP:
+        dir_counts = Counter(f.rsplit("/", 1)[0] + "/" for f in pruned_files if "/" in f)
+        for parent_dir, _ in dir_counts.most_common():
+            if len(pruned_files) <= _IGNORED_INDEX_FILE_CAP:
+                break
+            if not any(parent_dir.startswith(d) for d in pruned_dirs):
+                pruned_dirs.append(parent_dir)
+                pruned_files = [f for f in pruned_files if not f.startswith(parent_dir)]
+        pruned_dirs = sorted(set(pruned_dirs))
+    return {"files": pruned_files, "dirs": pruned_dirs}
+
+
+def _path_matches_ignored_index(rel: str, ignored_files: set[str], ignored_dirs: tuple[str, ...]) -> bool:
+    norm = rel.replace("\\", "/").removeprefix("./")
+    if norm in ignored_files:
+        return True
+    return any(norm.startswith(d) for d in ignored_dirs)
+
+
+def _merge_ignored_indexes(*indexes: dict[str, Any] | None) -> dict[str, list[str]]:
+    files: set[str] = set()
+    dirs: set[str] = set()
+    for idx in indexes:
+        if not isinstance(idx, dict):
+            continue
+        for f in idx.get("files") or []:
+            if isinstance(f, str) and f:
+                files.add(f)
+        for d in idx.get("dirs") or []:
+            if isinstance(d, str) and d:
+                dirs.add(d)
+    return _finalize_ignored_index(files, dirs)
+
+
+def snapshot(
+    folder: str,
+    *,
+    include_ignored: bool = True,
+    policy: dict[str, Any] | None = None,
+    out_ignored_index: dict[str, list[str]] | None = None,
+) -> dict[str, Any]:
+    """Capture HEAD, branch, and changed/untracked (plus optional audited ignored) file stats relative to `folder`."""
+    real_folder = os.path.realpath(folder)
+    large_ignored_warnings: list[tuple[str, int]] = []
+
+    def stat_entry(rel: str, *, warn_large_ignored: bool = False) -> dict[str, Any] | None:
         full = os.path.join(real_folder, rel)
         try:
             st = os.lstat(full)
             if stat.S_ISLNK(st.st_mode):
                 sha = hashlib.sha256(os.fsencode(os.readlink(full))).hexdigest()
             elif stat.S_ISREG(st.st_mode):
+                if warn_large_ignored and st.st_size > LARGE_IGNORED_WARN_BYTES:
+                    large_ignored_warnings.append((rel, st.st_size))
                 sha = file_sha256(full)
                 if not sha:
                     raise TeamError(f"无法读取快照文件摘要：{rel}", 2)
@@ -131,14 +480,22 @@ def snapshot(folder: str) -> dict[str, Any]:
         except OSError as err:
             raise TeamError(f"无法读取快照文件属性：{rel}", 2) from err
 
-    listed = _git(real_folder, "status", "--porcelain", "-uall", "--ignored=traditional", "-z", "--", ".")
+    ignored_mode = "matching" if include_ignored else "no"
+    listed, _ = _git_status_porcelain(real_folder, ignored_mode)
     if listed.returncode and is_git_repo(real_folder):
         raise TeamError("无法获取 Git 工作区状态，拒绝使用不完整快照", 2)
     if listed.returncode == 0:
+        eff_policy: dict[str, Any] | None = None
+        compiled: _CompiledIgnorePolicy | None = None
+        if include_ignored:
+            eff_policy = validate_snapshot_policy(policy) if policy is not None else resolve_snapshot_policy(real_folder, mode="run")
+            compiled = _CompiledIgnorePolicy(eff_policy)
+
         _, sub_prefix = git_toplevel_and_prefix(real_folder)
         head = _git(real_folder, "rev-parse", "HEAD").stdout.strip()
         branch = _git(real_folder, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         entries: dict[str, dict[str, Any]] = {}
+        raw_ignored: list[str] = []
         tokens = listed.stdout.split("\0")
         idx = 0
         while idx < len(tokens):
@@ -149,22 +506,101 @@ def snapshot(folder: str) -> dict[str, Any]:
             status, raw_rel = entry[:2], entry[3:].replace("\\", "/")
             rel = _strip_sub_prefix(raw_rel, sub_prefix)
             if rel is not None and not _is_internal_rel(rel):
-                if status == "!!" and any(d in IGNORED_WALK_DIRS for d in rel.split("/")[:-1]):
-                    continue
-                entries[rel] = {"status": status, "stat": stat_entry(rel)}
+                if status == "!!":
+                    if include_ignored:
+                        raw_ignored.append(rel)
+                else:
+                    entries[rel] = {"status": status, "stat": stat_entry(rel)}
             if ("R" in status or "C" in status) and idx < len(tokens):
                 raw_old = tokens[idx].replace("\\", "/")
                 idx += 1
                 old_rel = _strip_sub_prefix(raw_old, sub_prefix)
                 if old_rel is not None and not _is_internal_rel(old_rel):
                     entries[old_rel] = {"status": status + "<-", "stat": stat_entry(old_rel)}
-        return {
+
+        idx_files: set[str] = set()
+        idx_dirs: set[str] = set()
+        if include_ignored and compiled is not None:
+            def _ign_walk_error(err: OSError) -> None:
+                raise TeamError(f"无法扫描忽略目录：{err.filename}", 2) from err
+
+            for rel in raw_ignored:
+                is_dir_entry = rel.endswith("/")
+                if out_ignored_index is not None:
+                    if is_dir_entry:
+                        idx_dirs.add(rel)
+                    else:
+                        ex_pref = compiled.first_exempt_dir_prefix(rel, is_dir=False)
+                        if ex_pref:
+                            idx_dirs.add(ex_pref)
+                        else:
+                            idx_files.add(rel)
+
+                if is_dir_entry:
+                    if compiled.is_exempt_dir(rel):
+                        continue
+                    clean_rel = rel.rstrip("/")
+                    dir_full = os.path.join(real_folder, clean_rel)
+                    if not os.path.lexists(dir_full):
+                        continue
+                    if os.path.islink(dir_full) or is_junction(dir_full):
+                        if clean_rel not in entries and not compiled.is_exempt_file(clean_rel):
+                            entries[clean_rel] = {"status": "!!", "stat": stat_entry(clean_rel)}
+                        continue
+                    if not is_within_dir(dir_full, real_folder):
+                        raise TeamError(f"忽略目录越出工作区边界：{rel}", 2)
+                    if not os.path.isdir(dir_full):
+                        continue
+                    for root, dirs, names in os.walk(dir_full, followlinks=False, onerror=_ign_walk_error):
+                        kept_dirs: list[str] = []
+                        for d in dirs:
+                            d_full = os.path.join(root, d)
+                            d_rel = os.path.relpath(d_full, real_folder).replace("\\", "/")
+                            if os.path.islink(d_full) or is_junction(d_full):
+                                if d_rel not in entries and not _is_internal_rel(d_rel) and not compiled.is_exempt_dir(d_rel + "/"):
+                                    entries[d_rel] = {"status": "!!", "stat": stat_entry(d_rel)}
+                                continue
+                            if _is_internal_rel(d_rel) or compiled.is_exempt_dir(d_rel + "/"):
+                                continue
+                            kept_dirs.append(d)
+                        dirs[:] = kept_dirs
+                        for name in names:
+                            f_full = os.path.join(root, name)
+                            f_rel = os.path.relpath(f_full, real_folder).replace("\\", "/")
+                            if f_rel in entries or _is_internal_rel(f_rel) or compiled.is_exempt_file(f_rel):
+                                continue
+                            entries[f_rel] = {"status": "!!", "stat": stat_entry(f_rel, warn_large_ignored=True)}
+                else:
+                    if compiled.is_exempt_file(rel):
+                        continue
+                    if rel not in entries:
+                        entries[rel] = {"status": "!!", "stat": stat_entry(rel, warn_large_ignored=True)}
+
+            if out_ignored_index is not None:
+                compacted = _finalize_ignored_index(idx_files, idx_dirs)
+                out_ignored_index.clear()
+                out_ignored_index.update(compacted)
+
+            if large_ignored_warnings:
+                top_large = sorted(large_ignored_warnings, key=lambda x: x[1], reverse=True)[:3]
+                desc = ", ".join(f"{p} ({sz / 1_048_576:.1f} MB)" for p, sz in top_large)
+                say(
+                    f"快照提示：检测到 {len(large_ignored_warnings)} 个未豁免的大忽略文件（如 {desc}），"
+                    "仍已执行完整 SHA-256 审计；如属构建/数据产物，建议在全局 config.json 的 settings.snapshot_ignore_dirs / snapshot_ignore_globs 中追加豁免。"
+                )
+
+        snap_out: dict[str, Any] = {
+            "snapshot_version": SNAPSHOT_SCHEMA_VERSION,
+            "kind": "audit" if include_ignored else "code",
             "is_git": True,
             "head": head,
             "branch": branch,
             "captured_at": utc_now_iso(),
             "entries": entries,
         }
+        if eff_policy is not None:
+            snap_out["policy_digest"] = policy_digest(eff_policy)
+        return snap_out
 
     files: dict[str, dict[str, Any]] = {}
 
@@ -172,13 +608,18 @@ def snapshot(folder: str) -> dict[str, Any]:
         raise TeamError(f"无法扫描目录：{err.filename}", 2) from err
 
     for root, dirs, names in os.walk(real_folder, onerror=walk_error):
-        dirs[:] = [d for d in dirs if d not in IGNORED_WALK_DIRS]
+        dirs[:] = [d for d in dirs if d not in NON_GIT_WALK_EXCLUDED_DIRS]
         for name in names:
             if name in (".DS_Store", "Thumbs.db", WORKTREE_META_FILE):
                 continue
             rel = os.path.relpath(os.path.join(root, name), real_folder).replace("\\", "/")
             files[rel] = {"status": "??", "stat": stat_entry(rel)}
+    if out_ignored_index is not None:
+        out_ignored_index.clear()
+        out_ignored_index.update({"files": [], "dirs": []})
     return {
+        "snapshot_version": SNAPSHOT_SCHEMA_VERSION,
+        "kind": "audit" if include_ignored else "code",
         "is_git": False,
         "head": "",
         "branch": "",
@@ -187,14 +628,41 @@ def snapshot(folder: str) -> dict[str, Any]:
     }
 
 
+def code_snapshot(folder: str) -> dict[str, Any]:
+    """Capture a fast code-only snapshot (Git `--ignored=no`, zero `!!` scanning or hashing)."""
+    return snapshot(folder, include_ignored=False)
+
+
+def to_code_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
+    """Project any snapshot (legacy or v2 audit/code) onto code-only entries without mutating the input."""
+    entries = {
+        k: v for k, v in (snap.get("entries") or {}).items()
+        if isinstance(v, dict) and v.get("status") != "!!"
+    }
+    return {
+        "snapshot_version": SNAPSHOT_SCHEMA_VERSION,
+        "kind": "code",
+        "is_git": bool(snap.get("is_git", False)),
+        "head": str(snap.get("head") or ""),
+        "branch": str(snap.get("branch") or ""),
+        "captured_at": str(snap.get("captured_at") or ""),
+        "entries": entries,
+    }
+
+
 def snapshot_digest(snap: dict[str, Any]) -> str:
-    """Compute a deterministic hash representing the exact current code state."""
+    """Compute a deterministic hash representing the exact snapshot entries (full entries as given)."""
     parts = [snap.get("head", ""), snap.get("branch", "")]
     for rel in sorted(snap.get("entries", {})):
         ent = snap["entries"][rel]
         sha = (ent.get("stat") or {}).get("sha") or "DELETED"
         parts.append(f"{rel}:{ent.get('status', '')}:{sha}")
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
+def code_snapshot_digest(snap: dict[str, Any]) -> str:
+    """Compute a deterministic digest of effective code state only (excluding `!!` ignored entries)."""
+    return snapshot_digest(to_code_snapshot(snap))
 
 
 def diff_snapshots(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
@@ -219,6 +687,111 @@ def diff_snapshots(before: dict[str, Any], after: dict[str, Any]) -> dict[str, A
         "branch_changed": before.get("branch", "") != after.get("branch", ""),
         "changed_files": changed,
     }
+
+
+def diff_code_snapshots(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    """Compare two snapshots strictly on effective code entries (projecting both sides to code-only)."""
+    return diff_snapshots(to_code_snapshot(before), to_code_snapshot(after))
+
+
+def externalize_ignored_entries(snap: dict[str, Any], manifest_path: str) -> tuple[dict[str, Any], list[str]]:
+    """Externalize oversized `!!` audit entries into a SHA-256-verified gzip manifest to keep prep.json small."""
+    entries = snap.get("entries") or {}
+    ign_entries = {k: v for k, v in entries.items() if isinstance(v, dict) and v.get("status") == "!!"}
+    if not ign_entries:
+        return snap, []
+    needs_ext = len(ign_entries) > AUDIT_EXTERNALIZE_MAX_ENTRIES
+    payload_bytes: bytes | None = None
+    if not needs_ext:
+        payload_bytes = json.dumps({"version": 1, "entries": ign_entries}, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        needs_ext = len(payload_bytes) > AUDIT_EXTERNALIZE_MAX_BYTES
+    if not needs_ext:
+        return snap, []
+
+    if payload_bytes is None:
+        payload_bytes = json.dumps({"version": 1, "entries": ign_entries}, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    gz_bytes = gzip.compress(payload_bytes, compresslevel=6, mtime=0)
+    write_bytes_atomic(manifest_path, gz_bytes)
+    gz_sha = hashlib.sha256(gz_bytes).hexdigest()
+
+    code_entries = {k: v for k, v in entries.items() if not (isinstance(v, dict) and v.get("status") == "!!")}
+    slim_snap = {
+        **snap,
+        "entries": code_entries,
+        "ignored_manifest": {
+            "version": 1,
+            "format": "json.gz",
+            "count": len(ign_entries),
+            "sha256": gz_sha,
+            "size": len(gz_bytes),
+        },
+    }
+    top_dirs = Counter(k.split("/", 1)[0] for k in ign_entries if "/" in k).most_common(5)
+    hint = ", ".join(f"{d}/({c})" for d, c in top_dirs) or "(根目录文件)"
+    warn = (
+        f"未豁免的忽略文件达 {len(ign_entries)} 条，已自动外置至受校验审计清单（Top 目录：{hint}）；"
+        "如属构建/缓存产物，建议追加至全局 config.json 的 settings.snapshot_ignore_dirs。"
+    )
+    return slim_snap, [warn]
+
+
+def materialize_audit_snapshot(snap: dict[str, Any], manifest_path: str) -> dict[str, Any]:
+    """Verify and reload externalized `!!` entries from manifest_path; fail closed on any tampering or corruption."""
+    manifest = snap.get("ignored_manifest")
+    if not manifest:
+        return snap
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("version") != 1
+        or manifest.get("format") != "json.gz"
+        or not isinstance(manifest.get("sha256"), str)
+        or len(manifest["sha256"]) != 64
+        or not isinstance(manifest.get("size"), int)
+        or manifest["size"] < 0
+        or not isinstance(manifest.get("count"), int)
+        or manifest["count"] < 0
+    ):
+        raise TeamError("外置审计快照清单元数据非法，拒绝降级审计", 2)
+    if not os.path.exists(manifest_path) or os.path.islink(manifest_path) or not os.path.isfile(manifest_path):
+        raise TeamError(f"外置审计快照清单缺失或非普通文件：{manifest_path}", 2)
+    try:
+        actual_size = os.path.getsize(manifest_path)
+    except OSError as err:
+        raise TeamError(f"无法读取外置审计快照清单属性：{manifest_path}", 2) from err
+    if actual_size != manifest["size"]:
+        raise TeamError(f"外置审计快照清单体积不匹配（期望 {manifest['size']}，实际 {actual_size}）", 2)
+    actual_sha = file_sha256(manifest_path)
+    if actual_sha != manifest["sha256"]:
+        raise TeamError("外置审计快照清单 SHA-256 校验失败，可能已被篡改或损坏", 2)
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        with gzip.open(manifest_path, "rb") as gf:
+            while True:
+                buf = gf.read(65536)
+                if not buf:
+                    break
+                total += len(buf)
+                if total > AUDIT_EXTERNALIZE_MAX_UNCOMPRESSED_BYTES:
+                    raise TeamError("外置审计快照清单解压体积超出安全上限", 2)
+                chunks.append(buf)
+        parsed = json.loads(b"".join(chunks).decode("utf-8"))
+    except TeamError:
+        raise
+    except Exception as err:
+        raise TeamError(f"外置审计快照清单解析失败：{err}", 2) from err
+    ign_entries = parsed.get("entries") if isinstance(parsed, dict) else None
+    if not isinstance(ign_entries, dict) or len(ign_entries) != manifest["count"]:
+        raise TeamError("外置审计快照清单条目数量与声明不一致", 2)
+    for k, v in ign_entries.items():
+        if not isinstance(k, str) or not isinstance(v, dict) or v.get("status") != "!!":
+            raise TeamError(f"外置审计快照清单包含非法条目：{k!r}", 2)
+    merged = dict(ign_entries)
+    merged.update(snap.get("entries") or {})
+    out = dict(snap)
+    out["entries"] = merged
+    out.pop("ignored_manifest", None)
+    return out
 
 
 def save_dirty_file_snapshots(folder: str, snap: dict[str, Any], dest_dir: str) -> tuple[list[str], list[str]]:
@@ -250,8 +823,86 @@ def save_dirty_file_snapshots(folder: str, snap: dict[str, Any], dest_dir: str) 
 
 
 def capture_baseline(folder: str, baseline_files_dir: str | None = None) -> dict[str, Any]:
-    """Capture task baseline including pre-existing dirty/untracked files and content snapshots."""
-    snap = snapshot(folder)
+    """Capture task baseline as a code-only snapshot plus zero-I/O H1 ignored path index."""
+    real_folder = os.path.realpath(folder)
+    pre_ign_files: list[str] = []
+    pre_ign_dirs: list[str] = []
+
+    if is_git_repo(real_folder):
+        # Single fast Git pass (`--ignored=matching`) computes full SHA-256 ONLY for tracked/untracked code files,
+        # while recording zero-I/O ignored file & collapsed dir prefixes for H1 diff anti-leak!
+        listed, _ = _git_status_porcelain(real_folder, "matching")
+        if listed.returncode != 0:
+            raise TeamError("无法获取 Git 工作区状态，拒绝使用不完整快照", 2)
+        compiled = _CompiledIgnorePolicy(resolve_snapshot_policy(real_folder, mode="run"))
+        _, sub_prefix = git_toplevel_and_prefix(real_folder)
+        head = _git(real_folder, "rev-parse", "HEAD").stdout.strip()
+        branch = _git(real_folder, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        entries: dict[str, dict[str, Any]] = {}
+        raw_ign_files: set[str] = set()
+        raw_ign_dirs: set[str] = set()
+
+        def _stat_code(rel: str) -> dict[str, Any] | None:
+            full = os.path.join(real_folder, rel)
+            try:
+                st = os.lstat(full)
+                if stat.S_ISLNK(st.st_mode):
+                    sha = hashlib.sha256(os.fsencode(os.readlink(full))).hexdigest()
+                elif stat.S_ISREG(st.st_mode):
+                    sha = file_sha256(full)
+                    if not sha:
+                        raise TeamError(f"无法读取快照文件摘要：{rel}", 2)
+                else:
+                    sha = None
+                return {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha": sha}
+            except FileNotFoundError:
+                return None
+            except OSError as err:
+                raise TeamError(f"无法读取快照文件属性：{rel}", 2) from err
+
+        tokens = listed.stdout.split("\0")
+        idx = 0
+        while idx < len(tokens):
+            entry = tokens[idx]
+            idx += 1
+            if len(entry) <= 3:
+                continue
+            status, raw_rel = entry[:2], entry[3:].replace("\\", "/")
+            rel = _strip_sub_prefix(raw_rel, sub_prefix)
+            if rel is not None and not _is_internal_rel(rel):
+                if status == "!!":
+                    if rel.endswith("/"):
+                        raw_ign_dirs.add(rel)
+                    else:
+                        ex_pref = compiled.first_exempt_dir_prefix(rel, is_dir=False)
+                        if ex_pref:
+                            raw_ign_dirs.add(ex_pref)
+                        else:
+                            raw_ign_files.add(rel)
+                else:
+                    entries[rel] = {"status": status, "stat": _stat_code(rel)}
+            if ("R" in status or "C" in status) and idx < len(tokens):
+                raw_old = tokens[idx].replace("\\", "/")
+                idx += 1
+                old_rel = _strip_sub_prefix(raw_old, sub_prefix)
+                if old_rel is not None and not _is_internal_rel(old_rel):
+                    entries[old_rel] = {"status": status + "<-", "stat": _stat_code(old_rel)}
+
+        compacted = _finalize_ignored_index(raw_ign_files, raw_ign_dirs)
+        pre_ign_files = compacted["files"]
+        pre_ign_dirs = compacted["dirs"]
+        snap = {
+            "snapshot_version": SNAPSHOT_SCHEMA_VERSION,
+            "kind": "code",
+            "is_git": True,
+            "head": head,
+            "branch": branch,
+            "captured_at": utc_now_iso(),
+            "entries": entries,
+        }
+    else:
+        snap = code_snapshot(real_folder)
+
     dirty_tracked = sorted(
         rel for rel, info in snap["entries"].items() if info.get("status", "").strip() not in ("??", "!!")
     )
@@ -261,16 +912,17 @@ def capture_baseline(folder: str, baseline_files_dir: str | None = None) -> dict
     saved_copies: list[str] = []
     copy_warnings: list[str] = []
     if baseline_files_dir:
-        saved_copies, copy_warnings = save_dirty_file_snapshots(folder, snap, baseline_files_dir)
+        saved_copies, copy_warnings = save_dirty_file_snapshots(real_folder, snap, baseline_files_dir)
     return {
-        "folder": os.path.realpath(folder),
+        "folder": real_folder,
         "is_git": snap["is_git"],
         "branch": snap["branch"],
         "head": snap["head"],
-        "snapshot_digest": snapshot_digest(snap),
+        "snapshot_digest": code_snapshot_digest(snap),
         "captured_at": snap["captured_at"],
         "preexisting_dirty": dirty_tracked,
-        "preexisting_ignored": sorted(k for k, v in snap["entries"].items() if v["status"] == "!!"),
+        "preexisting_ignored": pre_ign_files,
+        "preexisting_ignored_dirs": pre_ign_dirs,
         "preexisting_untracked": untracked,
         "baseline_files_dir": baseline_files_dir or "",
         "saved_baseline_copies": saved_copies,
@@ -279,7 +931,7 @@ def capture_baseline(folder: str, baseline_files_dir: str | None = None) -> dict
     }
 
 
-def _glob_to_regex(pat: str) -> re.Pattern[str]:
+def _glob_to_regex(pat: str, *, case_sensitive: bool = True) -> re.Pattern[str]:
     """Compile a POSIX path glob (supporting multiple `**` segments) to an anchored regex."""
     pat = re.sub(r"(?<![^/])\*\*(?:/\*\*)+(?=/|$)", "**", pat)
     i = 0
@@ -308,7 +960,8 @@ def _glob_to_regex(pat: str) -> re.Pattern[str]:
             out.append(re.escape(pat[i]))
             i += 1
     out.append(r"\Z")
-    return re.compile("".join(out), re.DOTALL)
+    flags = re.DOTALL if case_sensitive else (re.DOTALL | re.IGNORECASE)
+    return re.compile("".join(out), flags)
 
 
 def _match_any_glob(rel_path: str, patterns: list[str]) -> bool:
@@ -393,20 +1046,52 @@ def collect_incremental_diff_since(
     folder: str,
     prev_snapshot: dict[str, Any],
     prev_files_dir: str | None = None,
+    *,
+    prev_ignored_index: dict[str, Any] | None = None,
+    baseline: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute exact diff of changes made AFTER prev_snapshot (for targeted verify rounds)."""
     real_folder = os.path.realpath(folder)
-    cur_snap = snapshot(real_folder)
-    delta = diff_snapshots(prev_snapshot, cur_snap)
+    cur_snap = code_snapshot(real_folder)
+    delta = diff_code_snapshots(prev_snapshot, cur_snap)
     chunks: list[str] = []
     skipped_sensitive: list[str] = []
     baseline_omitted: list[str] = []
     prev_entries = prev_snapshot.get("entries") or {}
 
+    # Build combined H1 historical ignored protection index (prev_snapshot `!!` + prev_ignored_index + task baseline)
+    hist_ign_files: set[str] = {
+        k for k, v in prev_entries.items() if isinstance(v, dict) and v.get("status") == "!!"
+    }
+    hist_ign_dirs: set[str] = set()
+    for src_idx in (
+        prev_ignored_index,
+        {
+            "files": (baseline.get("preexisting_ignored") or []),
+            "dirs": (baseline.get("preexisting_ignored_dirs") or []),
+        }
+        if isinstance(baseline, dict)
+        else None,
+    ):
+        if isinstance(src_idx, dict):
+            hist_ign_files.update(f for f in (src_idx.get("files") or []) if isinstance(f, str) and f)
+            hist_ign_dirs.update(d for d in (src_idx.get("dirs") or []) if isinstance(d, str) and d)
+    hist_ign_dirs_t = tuple(sorted(hist_ign_dirs))
+
     for rel in delta["changed_files"]:
-        if (is_sensitive_path(rel) or (prev_entries.get(rel) or {}).get("status") == "!!"
-                or (cur_snap["entries"].get(rel) or {}).get("status") == "!!"):
+        if (
+            is_sensitive_path(rel)
+            or (prev_entries.get(rel) or {}).get("status") == "!!"
+            or (cur_snap["entries"].get(rel) or {}).get("status") == "!!"
+        ):
             skipped_sensitive.append(rel)
+            continue
+        if _path_matches_ignored_index(rel, hist_ign_files, hist_ign_dirs_t):
+            baseline_omitted.append(rel)
+            chunks.append(
+                f"# [提示] 文件 {rel} 在基线或上轮评审快照中属于 Git 忽略路径；"
+                "为防止历史私有内容在取消忽略后泄漏至上下文，已跳过展开，请人工核对。"
+            )
             continue
         cur_full = os.path.join(real_folder, rel)
         prev_copy = os.path.join(prev_files_dir, rel) if prev_files_dir else None
@@ -466,6 +1151,12 @@ def collect_incremental_diff_since(
                 if is_sensitive_path(rel):
                     skipped_sensitive.append(rel)
                     continue
+                if _path_matches_ignored_index(rel, hist_ign_files, hist_ign_dirs_t):
+                    baseline_omitted.append(rel)
+                    chunks.append(
+                        f"# [提示] 提交变更文件 {rel} 在基线或上轮评审快照中属于 Git 忽略路径，已跳过展开以防泄漏历史私有内容，请人工核对。"
+                    )
+                    continue
                 head_selected.append(rel)
             if head_selected:
                 combined_changed_files = sorted(set(combined_changed_files) | set(head_selected))
@@ -497,6 +1188,7 @@ def _collect_untracked_diffs(
     include_files: set[str] | None = None,
     baseline_files_dir: str = "",
     preexisting_untracked: set[str] | None = None,
+    preexisting_ignored_dirs: tuple[str, ...] = (),
 ) -> tuple[str, list[str], list[str], list[str]]:
     real_folder = os.path.realpath(folder)
     listed = _git(real_folder, "ls-files", "--others", "--exclude-standard", "-z", "--", ".")
@@ -540,9 +1232,9 @@ def _collect_untracked_diffs(
                 chunks.append(ud)
                 total_bytes += len(ud.encode("utf-8", errors="replace"))
             continue
-        if rel in pre_untracked:
+        if _path_matches_ignored_index(rel, pre_untracked, preexisting_ignored_dirs):
             baseline_omitted.append(rel)
-            chunks.append(f"# [提示] 预存未跟踪文件 {rel} 基线副本缺失/超限，已跳过展开以防混入用户原有内容，请人工核对。")
+            chunks.append(f"# [提示] 预存未跟踪或历史忽略文件 {rel} 基线副本缺失/超限，已跳过展开以防混入用户原有内容，请人工核对。")
             continue
         proc = _git(real_folder, "diff", "--no-index", "--", "/dev/null", rel)
         if proc.returncode not in (0, 1) or (proc.returncode == 1 and not proc.stdout.strip() and proc.stderr.strip()):
@@ -573,10 +1265,14 @@ def collect_scoped_diff(
 
     _, sub_prefix = git_toplevel_and_prefix(real_folder)
     preexisting: set[str] = set()
+    preexisting_ign_files: set[str] = set()
+    preexisting_ign_dirs: tuple[str, ...] = ()
     baseline_files_dir = ""
     if exclude_preexisting and baseline:
         preexisting = set(baseline.get("preexisting_dirty") or []) | set(baseline.get("preexisting_untracked") or [])
-        preexisting.update(baseline.get("preexisting_ignored") or [])
+        preexisting_ign_files = set(baseline.get("preexisting_ignored") or [])
+        preexisting.update(preexisting_ign_files)
+        preexisting_ign_dirs = tuple(sorted(d for d in (baseline.get("preexisting_ignored_dirs") or []) if isinstance(d, str) and d))
         baseline_files_dir = str(baseline.get("baseline_files_dir") or "")
     inc_set = {p.replace("\\", "/") for p in include_files} if include_files else None
 
@@ -584,6 +1280,8 @@ def collect_scoped_diff(
         names_p = _git(real_folder, "diff", f"{diff_base}...HEAD", "--name-only", "-z", "--", ".", check=True)
         selected: list[str] = []
         skipped_sens: list[str] = []
+        omitted_base: list[str] = []
+        omitted_notes: list[str] = []
         for raw in [p for p in names_p.stdout.split("\0") if p]:
             rel = _strip_sub_prefix(raw, sub_prefix)
             if rel is None or _is_internal_rel(rel):
@@ -593,16 +1291,25 @@ def collect_scoped_diff(
             if is_sensitive_path(rel):
                 skipped_sens.append(rel)
                 continue
+            if exclude_preexisting and _path_matches_ignored_index(rel, preexisting_ign_files, preexisting_ign_dirs):
+                omitted_base.append(rel)
+                omitted_notes.append(
+                    f"# [提示] 文件 {rel} 在任务基线中属于 Git 忽略路径，已跳过展开以防混入历史私有内容，请人工核对。"
+                )
+                continue
             selected.append(rel)
-        diff_text = ""
+        diff_parts: list[str] = []
         if selected:
             proc = _git(real_folder, "diff", f"{diff_base}...HEAD", "--", *selected, check=True)
-            diff_text = redact_secrets(proc.stdout.rstrip())
+            if proc.stdout.strip():
+                diff_parts.append(redact_secrets(proc.stdout.rstrip()))
+        diff_parts.extend(omitted_notes)
         return {
-            "diff": diff_text,
+            "diff": "\n".join(diff_parts),
             "label": f"git diff {diff_base}...HEAD",
             "skipped_sensitive": sorted(set(skipped_sens)),
             "excluded_preexisting": sorted(preexisting),
+            "baseline_omitted": sorted(set(omitted_base)),
         }
 
     head_p = _git(real_folder, "rev-parse", "--verify", "HEAD")
@@ -650,7 +1357,7 @@ def collect_scoped_diff(
     skipped_preexisting: list[str] = []
     baseline_omitted: list[str] = []
 
-    current_snap = snapshot(real_folder) if baseline else None
+    current_snap = code_snapshot(real_folder) if baseline else None
     baseline_entries = (baseline.get("snapshot") or {}).get("entries", {}) if baseline else {}
 
     # Also detect pre-existing dirty files that were later reverted to HEAD during task
@@ -661,7 +1368,7 @@ def collect_scoped_diff(
         if is_sensitive_path(rel):
             skipped_sensitive.append(rel)
             continue
-        if exclude_preexisting and rel in preexisting and current_snap:
+        if exclude_preexisting and _path_matches_ignored_index(rel, preexisting, preexisting_ign_dirs) and current_snap:
             handled_preexisting.add(rel)
             cur_sha = ((current_snap["entries"].get(rel) or {}).get("stat") or {}).get("sha")
             old_sha = ((baseline_entries.get(rel) or {}).get("stat") or {}).get("sha")
@@ -678,7 +1385,7 @@ def collect_scoped_diff(
             # Do NOT fall back to full `git diff HEAD` when baseline copy is missing/oversized!
             baseline_omitted.append(rel)
             baseline_delta_chunks.append(
-                f"# [提示] 预存脏文件 {rel} 基线副本缺失或超过 {MAX_BASELINE_COPY_BYTES} 字节限制，"
+                f"# [提示] 预存脏文件或历史忽略文件 {rel} 基线副本缺失或超过 {MAX_BASELINE_COPY_BYTES} 字节限制，"
                 "已跳过回退完整 HEAD Diff 以防混入用户原有修改，请人工核对。"
             )
             continue
@@ -724,7 +1431,12 @@ def collect_scoped_diff(
                 skipped_preexisting.append(rel)
 
     untracked_diff, extra_sens, _, untracked_omitted = _collect_untracked_diffs(
-        real_folder, untracked_skip, inc_set, baseline_files_dir, preexisting_untracked=pre_untracked_set
+        real_folder,
+        untracked_skip,
+        inc_set,
+        baseline_files_dir,
+        preexisting_untracked=pre_untracked_set,
+        preexisting_ignored_dirs=preexisting_ign_dirs,
     )
     skipped_sensitive.extend(extra_sens)
     baseline_omitted.extend(untracked_omitted)
@@ -866,6 +1578,56 @@ def create_isolated_workspace(
     }
 
 
+def _git_check_ignore(folder: str, rel_paths: list[str]) -> set[str]:
+    """Batch-check which relative paths match Git ignore rules (--no-index catches force-staged paths too); fail closed on Git error."""
+    if not rel_paths or not is_git_repo(folder):
+        return set()
+    real_folder = os.path.realpath(folder)
+    payload = "\0".join(p.replace("\\", "/") for p in rel_paths) + "\0"
+    proc = _git(real_folder, "check-ignore", "--no-index", "--stdin", "-z", input_text=payload)
+    if proc.returncode not in (0, 1):
+        raise TeamError(
+            f"核验 Git 忽略规则失败（git check-ignore 退出码 {proc.returncode}）：{proc.stderr.strip()[:300]}",
+            2,
+        )
+    if proc.returncode == 1 or not proc.stdout:
+        return set()
+    return {p.replace("\\", "/") for p in proc.stdout.split("\0") if p}
+
+
+def _git_tracked_in_head(folder: str, rel_paths: list[str]) -> set[str]:
+    """Return subset of relative paths that exist in HEAD tree of `folder`."""
+    if not rel_paths or not is_git_repo(folder):
+        return set()
+    real_folder = os.path.realpath(folder)
+    if _git(real_folder, "rev-parse", "--verify", "HEAD").returncode != 0:
+        return set()
+    proc = _git(real_folder, "ls-tree", "--name-only", "-z", "HEAD", "--", *rel_paths)
+    if proc.returncode != 0:
+        raise TeamError(
+            f"核验 Git HEAD 跟踪路径失败（git ls-tree 退出码 {proc.returncode}）：{proc.stderr.strip()[:300]}",
+            2,
+        )
+    return {p.replace("\\", "/") for p in proc.stdout.split("\0") if p}
+
+
+def _filter_snapshot_for_policy(snap: dict[str, Any], compiled: _CompiledIgnorePolicy) -> dict[str, Any]:
+    """Drop `!!` entries from a snapshot that are exempt under `compiled` (for consistent legacy/upgraded diffing)."""
+    if not snap.get("is_git"):
+        return snap
+    entries = snap.get("entries") or {}
+    filtered: dict[str, Any] = {}
+    for rel, info in entries.items():
+        if isinstance(info, dict) and info.get("status") == "!!":
+            is_dir = rel.endswith("/")
+            if compiled.is_exempt_dir(rel) if is_dir else compiled.is_exempt_file(rel):
+                continue
+        filtered[rel] = info
+    if len(filtered) == len(entries):
+        return snap
+    return {**snap, "entries": filtered}
+
+
 def integrate_isolated_workspace(
     ws_meta: dict[str, Any],
     owned_globs: list[str] | None = None,
@@ -961,6 +1723,11 @@ def integrate_isolated_workspace(
 
     expected_target_state: dict[str, tuple[bool, str | None]] = {}
     expected_work_state: dict[str, tuple[bool, str | None]] = {}
+    work_ignored_candidates = _git_check_ignore(work_dir, changed) if after_snap.get("is_git") else set()
+    work_head_tracked = _git_tracked_in_head(work_dir, sorted(work_ignored_candidates)) if work_ignored_candidates else set()
+    repo_ignored_candidates = _git_check_ignore(repo_dir, changed) if target_snap.get("is_git") else set()
+    repo_head_tracked = _git_tracked_in_head(repo_dir, sorted(repo_ignored_candidates)) if repo_ignored_candidates else set()
+
     for rel in changed:
         if any(c["file"] == rel for c in conflicts):
             continue
@@ -976,13 +1743,27 @@ def integrate_isolated_workspace(
         work_exists, work_sha = _read_sha_strict(src_path, "隔离源文件")
         if not os.path.isdir(work_dir) or not os.path.isdir(repo_dir):
             raise TeamError("整合目录消失，拒绝继续", 2)
-        for snap, actual, label in ((target_snap, target_sha, "目标文件"), (after_snap, work_sha, "隔离源文件")):
-            entry = snap["entries"].get(rel)
-            if entry and (entry.get("stat") or {}).get("sha") != actual:
-                raise TeamError(f"{label} {rel} 在快照后发生变化，已中止整合", 3)
-            if entry and entry.get("status") == "!!":
-                conflicts.append({"file": rel, "reason": "忽略文件仅审计，不自动整合"})
-                break
+        ignored_conflict = False
+        if base_entry and base_entry.get("status") == "!!":
+            conflicts.append({"file": rel, "reason": "忽略文件仅审计，不自动整合"})
+            ignored_conflict = True
+        if not ignored_conflict:
+            for snap, actual, label in ((target_snap, target_sha, "目标文件"), (after_snap, work_sha, "隔离源文件")):
+                entry = snap["entries"].get(rel)
+                if entry and (entry.get("stat") or {}).get("sha") != actual:
+                    raise TeamError(f"{label} {rel} 在快照后发生变化，已中止整合", 3)
+                if entry and entry.get("status") == "!!":
+                    conflicts.append({"file": rel, "reason": "忽略文件仅审计，不自动整合"})
+                    ignored_conflict = True
+                    break
+        if not ignored_conflict and rel in work_ignored_candidates and rel not in work_head_tracked:
+            conflicts.append({"file": rel, "reason": "忽略文件仅审计，不自动整合"})
+            ignored_conflict = True
+        if not ignored_conflict and target_exists and rel in repo_ignored_candidates and rel not in repo_head_tracked:
+            conflicts.append({"file": rel, "reason": "目标路径在主仓库属于忽略文件，仅审计不自动覆盖"})
+            ignored_conflict = True
+        if ignored_conflict:
+            continue
         if pinned_targets.get(rel) != (target_exists, target_sha):
             raise TeamError(f"目标文件 {rel} 在快照期间被并发修改，已中止整合", 3)
         expected_target_state[rel] = (target_exists, target_sha)
@@ -1128,13 +1909,24 @@ def integrate_isolated_workspace(
             merged_entries = {
                 k: v for k, v in (prev_root.get("entries") or {}).items()
                 if not (k == sub_rel or k.startswith(prefix))
+                or (isinstance(v, dict) and v.get("status") == "!!")
             }
             for k, v in (cur_root.get("entries") or {}).items():
-                if k == sub_rel or k.startswith(prefix):
+                if (k == sub_rel or k.startswith(prefix)) and not (isinstance(v, dict) and v.get("status") == "!!"):
                     merged_entries[k] = v
             integrated_root_snap = {**prev_root, "entries": merged_entries}
         else:
             integrated_root_snap = prev_root if isinstance(prev_root, dict) else None
+    # Never absorb unintegrated `!!` entries into `integrated_snapshot`
+    prev_ws_entries = before_snap.get("entries") or {}
+    safe_after_entries = {
+        k: v for k, v in (after_snap.get("entries") or {}).items()
+        if not (isinstance(v, dict) and v.get("status") == "!!")
+    }
+    for k, v in prev_ws_entries.items():
+        if isinstance(v, dict) and v.get("status") == "!!" and k not in safe_after_entries:
+            safe_after_entries[k] = v
+    safe_integrated_snap = {**after_snap, "entries": safe_after_entries}
     return {
         "status": "integrated",
         "changed_files": changed,
@@ -1142,14 +1934,16 @@ def integrate_isolated_workspace(
         "conflicts": [],
         "applied": applied,
         "deleted": deleted,
-        "integrated_snapshot": after_snap,
-        "integrated_digest": snapshot_digest(after_snap),
+        "integrated_snapshot": safe_integrated_snap,
+        "integrated_digest": snapshot_digest(safe_integrated_snap),
         "integrated_root_snapshot": integrated_root_snap,
     }
 
 
-def inspect_workspace_unintegrated(ws_meta: dict[str, Any]) -> dict[str, Any]:
-    """Inspect full worktree_root & work_dir relative to last integrated snapshot (check scope == deletion scope, closes H1!)."""
+def inspect_workspace_unintegrated(ws_meta: dict[str, Any], *, mode: str = "gate") -> dict[str, Any]:
+    """Inspect full worktree_root & work_dir relative to last integrated snapshot (`mode`: 'gate' | 'cleanup')."""
+    if mode not in ("gate", "cleanup"):
+        raise TeamError(f"非法的隔离工作区检查模式：{mode!r}", 1)
     role = str(ws_meta.get("role") or "").upper()
     raw_work = str(ws_meta.get("work_dir") or "")
     raw_repo = str(ws_meta.get("repo_dir") or "")
@@ -1171,10 +1965,12 @@ def inspect_workspace_unintegrated(ws_meta: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(base_snap, dict):
         return {"role": role, "unintegrated": True, "error": "隔离工作区缺少有效基线快照", "changed_files": []}
     try:
-        cur_snap = snapshot(real_work)
+        eff_policy = resolve_snapshot_policy(real_work, mode=mode)
+        compiled = _CompiledIgnorePolicy(eff_policy)
+        cur_snap = snapshot(real_work, policy=eff_policy)
     except BaseException as err:
         return {"role": role, "unintegrated": True, "error": f"隔离工作区快照读取失败：{err}", "changed_files": []}
-    delta = diff_snapshots(base_snap, cur_snap)
+    delta = diff_snapshots(_filter_snapshot_for_policy(base_snap, compiled), cur_snap)
     changed_files = list(delta["changed_files"])
     head_changed = bool(delta["head_changed"])
     branch_changed = bool(delta["branch_changed"])
@@ -1189,12 +1985,14 @@ def inspect_workspace_unintegrated(ws_meta: dict[str, Any]) -> dict[str, Any]:
     # For monorepo subdirectory worktrees, ALSO scan full worktree_root so cleanup never silently deletes sibling-dir edits!
     if real_wt_root != real_work:
         try:
-            cur_root_snap = snapshot(real_wt_root)
+            root_policy = resolve_snapshot_policy(real_wt_root, mode=mode)
+            root_compiled = _CompiledIgnorePolicy(root_policy)
+            cur_root_snap = snapshot(real_wt_root, policy=root_policy)
         except BaseException as err:
             return {"role": role, "unintegrated": True, "error": f"隔离工作树根目录快照读取失败：{err}", "changed_files": changed_files}
         root_base = ws_meta.get("last_integrated_root_snapshot") or ws_meta.get("root_initial_snapshot")
         if isinstance(root_base, dict):
-            root_delta = diff_snapshots(root_base, cur_root_snap)
+            root_delta = diff_snapshots(_filter_snapshot_for_policy(root_base, root_compiled), cur_root_snap)
             extra = [f for f in root_delta["changed_files"] if f not in changed_files]
             changed_files.extend(extra)
             head_changed = head_changed or bool(root_delta["head_changed"])

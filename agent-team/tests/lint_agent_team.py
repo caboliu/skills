@@ -13,7 +13,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 from agent_team.config import load_agents_registry
+from agent_team.constants import CALLER_MODE_SOURCES, MODE_RANK, MODE_SOURCES, VALID_MODE_POLICIES, VALID_MODES
 from agent_team.scenes import list_scenes
+from agent_team.tasks import mode_requirements
 
 SECRET_SCAN_RE = re.compile(
     r"(sk-[A-Za-z0-9_-]{24,}|ghp_[A-Za-z0-9]{24,}|AIza[0-9A-Za-z_-]{30,}|-----BEGIN [A-Z ]+PRIVATE KEY-----)"
@@ -123,13 +125,86 @@ def main() -> None:
                 rel_md = os.path.relpath(md, ROOT).replace("\\", "/")
                 errors.append(f"{rel_md}: 链接目标不存在 -> {target}")
 
+    # 6. Mode/policy semantic separation, monotonic requirements & core docs coverage
+    if "auto" in VALID_MODES:
+        errors.append("constants.py: auto 不得注册为任务实际执行模式 VALID_MODES")
+    if set(VALID_MODES) != {"light", "standard", "full"}:
+        errors.append(f"constants.py: VALID_MODES 异常 -> {VALID_MODES}")
+    if set(VALID_MODE_POLICIES) != {"auto", *VALID_MODES}:
+        errors.append(f"constants.py: VALID_MODE_POLICIES 必须精确等于 auto + VALID_MODES -> {VALID_MODE_POLICIES}")
+    if tuple(MODE_RANK.get(m) for m in ("light", "standard", "full")) != (1, 2, 3):
+        errors.append(f"constants.py: MODE_RANK 顺序异常 -> {MODE_RANK}")
+    if set(CALLER_MODE_SOURCES) != {"explicit", "pm_auto"} or not set(CALLER_MODE_SOURCES).issubset(set(MODE_SOURCES)):
+        errors.append(f"constants.py: CALLER_MODE_SOURCES/MODE_SOURCES 定义异常 -> {CALLER_MODE_SOURCES} / {MODE_SOURCES}")
+
+    expected_req_keys = {
+        "require_ac": bool,
+        "require_contract": bool,
+        "required_contract_roles": list,
+        "require_independent_review": bool,
+        "required_review_roles": list,
+        "require_independent_acceptance": bool,
+    }
+    reqs: dict[str, dict] = {}
+    for m in VALID_MODES:
+        try:
+            req = mode_requirements(m)
+            if not isinstance(req, dict):
+                errors.append(f"tasks.py: mode_requirements({m!r}) 未返回 dict")
+                continue
+            mode_ok = True
+            for k, tp in expected_req_keys.items():
+                if k not in req or not isinstance(req[k], tp) or (tp is list and not all(isinstance(x, str) for x in req[k])):
+                    errors.append(f"tasks.py: mode_requirements({m!r}) 缺少字段 {k} 或类型非 {tp.__name__}")
+                    mode_ok = False
+            if mode_ok:
+                reqs[m] = req
+        except Exception as err:
+            errors.append(f"tasks.py: mode_requirements({m!r}) 调用失败：{err}")
+
+    if set(reqs) == {"light", "standard", "full"}:
+        for low, high in (("light", "standard"), ("standard", "full")):
+            for bkey in ("require_ac", "require_contract", "require_independent_review", "require_independent_acceptance"):
+                if reqs[low][bkey] and not reqs[high][bkey]:
+                    errors.append(f"tasks.py: mode_requirements 单调性破坏：{low}.{bkey}=True 但 {high}.{bkey}=False")
+            for lkey in ("required_contract_roles", "required_review_roles"):
+                if not set(reqs[low][lkey]).issubset(set(reqs[high][lkey])):
+                    errors.append(f"tasks.py: mode_requirements 单调性破坏：{low}.{lkey} 非 {high}.{lkey} 子集")
+        if reqs["standard"]["require_ac"] is not True or reqs["standard"]["require_contract"] is not True or reqs["standard"]["require_independent_review"] is not True:
+            errors.append("tasks.py: standard 模式必须强制要求 AC、接口契约与独立评审")
+        if not {"FE", "BE"}.issubset(set(reqs["standard"]["required_contract_roles"])):
+            errors.append("tasks.py: standard 模式必要契约角色必须包含 FE、BE")
+        if (
+            reqs["full"]["require_ac"] is not True
+            or reqs["full"]["require_contract"] is not True
+            or reqs["full"]["require_independent_review"] is not True
+            or reqs["full"]["require_independent_acceptance"] is not True
+            or not {"PR", "TR"}.issubset(set(reqs["full"]["required_review_roles"]))
+            or not {"FE", "BE"}.issubset(set(reqs["full"]["required_contract_roles"]))
+        ):
+            errors.append("tasks.py: full 模式必须强制要求 AC、FE/BE 契约、PR/TR 双评审与独立 QA 验收")
+
+    for rel_doc, required_tokens in (
+        ("SKILL.md", ("auto", "upgrade-mode", "--mode-source", "--to")),
+        ("references/workflow.md", ("auto", "upgrade-mode", "--to", "settings.default_mode")),
+    ):
+        doc_path = os.path.join(ROOT, rel_doc)
+        if not os.path.isfile(doc_path):
+            errors.append(f"缺少核心模式规范文档：{rel_doc}")
+            continue
+        with open(doc_path, encoding="utf-8") as f:
+            doc_text = f.read()
+        for token in required_tokens:
+            if token not in doc_text:
+                errors.append(f"{rel_doc}: 缺少核心命令或策略标识 {token!r}")
+
     if errors:
         print("LINT FAILED:", file=sys.stderr)
         for e in errors:
             print(f"  - {e}", file=sys.stderr)
         sys.exit(1)
 
-    print("LINT PASSED: syntax, UTF-8 no-BOM, agents.json, strict JSON schemas, scenes, links, and secret scan all OK.")
+    print("LINT PASSED: syntax, UTF-8 no-BOM, agents.json, strict JSON schemas, scenes, links, mode policy, and secret scan all OK.")
 
 
 if __name__ == "__main__":

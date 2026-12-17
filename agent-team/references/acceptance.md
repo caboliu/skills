@@ -18,11 +18,13 @@
 
 每条 AC 可绑定 `watch_scope`（目录/文件 glob 列表）：
 - 修复代码后，程序自动比对修复 diff 与各 AC 的 `watch_scope`，仅把命中的已通过 AC 标记为 `stale`（需复验），未受影响的旧证据继续有效；
-- 若接口契约版本升级，所有旧契约版本下通过的 AC 自动标为 `stale`。
+- 若接口契约版本升级，所有旧契约版本下通过的 AC 自动标为 `stale`；
+- 若任务执行 `task upgrade-mode` 单向升档，原 `passed` AC 裁决/签核标为 `stale`（禁止旧档位 `signoff-ac` 替代 `full` 独立 `QA`），但底层仍有效的原始运行证据（`evidence`）予以保留，在代码与契约未漂移的前提下可被新模式评审或 `QA` 直接重新引用；原有失败证据与 `requested_evidence` 补测清单全部保留。
 
 ## 3. 确定性完成门禁 (`task check-complete`)
 
 任务标记为 `completed` 前，Python 程序强制校验全部条件：
+- 当前任务 `mode` 与历史最高档位及派生门禁字段自洽（禁止 `auto` 落盘，禁止通过降档规避评审或 `QA`）；
 - 不存在未关闭的 `P0`/`P1`、需求遗漏或 `blocks_delivery=true` 问题；
 - 不存在已修复但未经独立复核（`fixed_pending_verify`）的问题；
 - 所有适用 AC 状态均为 `passed`，且需运行验证的 AC 均绑定了有效证据，无 `failed`/`unverified`/`stale`；

@@ -10,18 +10,23 @@ import re
 import stat
 from typing import Any, Iterator
 
-from .config import data_dir, discover_global_rules, discover_project_rules
+from .config import data_dir, default_mode_policy, discover_global_rules, discover_project_rules, load_config
 from .constants import (
     ALL_TASK_STATES,
+    CALLER_MODE_SOURCES,
     DEFAULT_REVIEW_VERIFY_BUDGET,
     ISSUE_CATEGORIES,
     ISSUE_SCOPES,
     ISSUE_SEVERITIES,
     ISSUE_STATUSES,
+    MODE_RANK,
+    SNAPSHOT_SCHEMA_VERSION,
     TASK_EXCEPTION_STATES,
     TASK_ID_RE,
     TASK_PHASES,
+    VALID_MODE_POLICIES,
     VALID_MODES,
+    VALID_ROLES,
 )
 from .errors import TeamError, say
 from .fs_utils import (
@@ -38,12 +43,17 @@ from .fs_utils import (
 from .schema_utils import compute_issue_fingerprint
 from .workspace import (
     _match_any_glob,
+    _merge_ignored_indexes,
     capture_baseline,
+    code_snapshot,
+    code_snapshot_digest,
+    diff_code_snapshots,
     diff_snapshots,
     file_sha256,
     inspect_workspace_unintegrated,
     snapshot,
     snapshot_digest,
+    to_code_snapshot,
 )
 
 ALLOWED_SIGNOFF_ROLES = frozenset({"PM", "PR", "TR", "QA"})
@@ -531,6 +541,8 @@ def _read_task_unlocked(tdir: str, task_id: str) -> tuple[dict[str, Any], dict[s
     if not os.path.isfile(st_path):
         raise TeamError(f"找不到任务 {task_id}（{st_path} 不存在）", 1)
     state = read_json(st_path)
+    if state.get("schema_version") == "1.1":
+        state.setdefault("mode_version", 1)
     # Single authoritative atomic source of truth: embedded issues_ledger inside state.json
     if isinstance(state.get("issues_ledger"), dict):
         issues = state["issues_ledger"]
@@ -547,13 +559,22 @@ def load_task(folder: str, task_id: str) -> tuple[str, dict[str, Any], dict[str,
     return tdir, state, issues
 
 
-def save_task(tdir: str, state: dict[str, Any], issues: dict[str, Any] | None = None) -> None:
+def save_task(
+    tdir: str,
+    state: dict[str, Any],
+    issues: dict[str, Any] | None = None,
+    *,
+    prechecked_gate: dict[str, Any] | None = None,
+) -> None:
     """Single-atomic-commit persistence: embed issues_ledger in state.json so crash never splits state & issues."""
+    if state.get("mode") not in VALID_MODES:
+        raise TeamError("任务只能保存 light、standard 或 full 实际协作模式", 1)
     state["updated_at"] = utc_now_iso()
     if issues is not None:
         state["issues_ledger"] = issues
     if state.get("state") in ("completed", "blocked"):
-        _demote_completed_if_gate_fails(state, evaluate_completion(state, state.get("issues_ledger") or {}))
+        gate = prechecked_gate if prechecked_gate is not None else evaluate_completion(state, state.get("issues_ledger") or {})
+        _demote_completed_if_gate_fails(state, gate)
     write_json_atomic(os.path.join(tdir, "state.json"), state)
     # Keep standalone issues.json synchronized as a non-authoritative human-readable mirror.
     # Never raise after authoritative state.json has already committed (prevents misleading caller retries).
@@ -658,12 +679,145 @@ def _normalize_ac_item(
     }
 
 
+def resolve_task_mode(
+    mode: str | None = None, *, mode_source: str | None = None, mode_reason: str | None = None,
+) -> tuple[str, dict[str, str]]:
+    if mode_source is not None:
+        if mode_source not in CALLER_MODE_SOURCES:
+            raise TeamError(f"协作模式来源非法：{mode_source!r}", 1)
+        if mode not in VALID_MODES:
+            raise TeamError("--mode-source 必须配合实际协作模式 --mode 使用", 1)
+    if mode_reason is not None and not isinstance(mode_reason, str):
+        raise TeamError("协作模式选择原因必须为字符串", 1)
+    reason = (mode_reason or "").strip()
+    if mode_source == "pm_auto" and not reason:
+        raise TeamError("pm_auto 必须指定实际协作模式及非空 --mode-reason", 1)
+    legacy_light = False
+    if mode is None:
+        requested, legacy_light = default_mode_policy(load_config(required=False)["settings"])
+        source = "config"
+    else:
+        if mode not in VALID_MODE_POLICIES:
+            raise TeamError(f"协作模式非法：{mode!r}", 1)
+        requested = mode
+        source = mode_source or "explicit"
+    if requested == "auto" or legacy_light:
+        if legacy_light:
+            explanation = "旧配置 light 未显式确认，回退到 standard；如需保持 light，请重新执行 team.py mode light"
+            say("警告：" + explanation)
+        else:
+            explanation = "auto 缺少 PM 判定上下文，回退到 standard"
+        return "standard", {"requested": requested, "source": "fallback",
+                            "reason": f"{reason}；{explanation}" if reason else explanation}
+    return requested, {"requested": requested, "source": source, "reason": reason or f"{source} 选择 {requested}"}
+
+
+def mode_requirements(mode: str) -> dict[str, Any]:
+    if mode not in VALID_MODES:
+        raise TeamError(f"任务实际协作模式非法：{mode!r}", 1)
+    standard = MODE_RANK[mode] >= MODE_RANK["standard"]
+    return {
+        "require_ac": standard,
+        "require_contract": standard,
+        "required_contract_roles": ["FE", "BE"] if standard else [],
+        "require_independent_review": standard,
+        "required_review_roles": ["PR", "TR"] if mode == "full" else [],
+        "require_independent_acceptance": mode == "full",
+    }
+
+
+def _roles(values: list[str], allowed: tuple[str, ...] | frozenset[str]) -> list[str]:
+    if not isinstance(values, list) or any(not isinstance(r, str) or r.strip().upper() not in allowed for r in values):
+        raise TeamError(f"协作角色列表非法：{values!r}", 1)
+    return list(dict.fromkeys(r.strip().upper() for r in values))
+
+
+def effective_requirements(state: dict[str, Any]) -> dict[str, Any]:
+    """Combine the highest mode reached with stricter task-specific requirements."""
+    mode = state.get("mode")
+    req = mode_requirements(mode)
+    history = state.get("mode_history", [])
+    if not isinstance(history, list):
+        raise TeamError("mode_history 必须为列表", 1)
+    for event in history:
+        if not isinstance(event, dict) or event.get("to") not in VALID_MODES:
+            raise TeamError("协作模式历史记录非法", 1)
+        if MODE_RANK[event["to"]] > MODE_RANK[mode]:
+            mode = event["to"]
+            req = mode_requirements(mode)
+    contract = state.get("contract") or {}
+    rc = state.get("review_control") or {}
+    contract_roles = _roles(contract.get("required_roles", []), VALID_ROLES)
+    reviewers = _roles(rc.get("required_review_roles", []), ALLOWED_VERIFIER_ROLES)
+    # Full requires two distinct independent roles. A valid custom pair can replace PR/TR.
+    if len(reviewers) >= 2:
+        req["required_review_roles"] = []
+    req["required_review_roles"] = list(dict.fromkeys(reviewers + req["required_review_roles"]))
+    req["required_contract_roles"] = list(dict.fromkeys(contract_roles + req["required_contract_roles"]))
+    req["require_contract"] |= bool(contract.get("required") or contract_roles)
+    req["require_independent_review"] |= bool(rc.get("require_independent_review") or reviewers)
+    req["require_independent_acceptance"] |= bool(rc.get("require_independent_acceptance"))
+    return req
+
+
+def _matches_mode_version(value: Any, mode_version: int) -> bool:
+    return type(value) is int and type(mode_version) is int and value == mode_version
+
+
+def validate_mode_invariants(state: dict[str, Any]) -> dict[str, Any]:
+    req = effective_requirements(state)
+    history = state.get("mode_history", [])
+    version = state.get("mode_version", 1)
+    if type(version) is not int or version < 1:
+        raise TeamError("mode_version 必须为正整数", 1)
+    if history or version > 1 or state.get("schema_version") == "1.2":
+        if len(history) != version or "mode_version" not in state:
+            raise TeamError("mode_version 与模式历史不一致", 1)
+        previous = None
+        for index, event in enumerate(history, 1):
+            if (type(event.get("version")) is not int or event["version"] != index or event.get("from") != previous
+                    or (previous and MODE_RANK[event["to"]] <= MODE_RANK[previous])):
+                raise TeamError("协作模式历史存在降档或版本不连续", 1)
+            previous = event["to"]
+        if previous != state["mode"]:
+            raise TeamError("当前协作模式与历史最高档位不一致", 1)
+    contract = state.get("contract") or {}
+    rc = state.get("review_control") or {}
+    if (req["require_contract"] and contract.get("required") is not True
+            or not set(req["required_contract_roles"]).issubset(contract.get("required_roles", []))):
+        raise TeamError("协作模式要求的接口契约或必要角色被削弱", 1)
+    review_required = rc.get("require_independent_review", state.get("schema_version") != "1.2")
+    if (req["require_independent_review"] and review_required is not True
+            or not set(req["required_review_roles"]).issubset(rc.get("required_review_roles", []))):
+        raise TeamError("协作模式要求的独立评审或必要角色被削弱", 1)
+    if req["require_independent_acceptance"] and rc.get("require_independent_acceptance") is not True:
+        raise TeamError("协作模式要求的独立业务验收被削弱", 1)
+    return req
+
+
+def _apply_mode_requirements(state: dict[str, Any]) -> bool:
+    req = effective_requirements(state)
+    contract, rc = state["contract"], state["review_control"]
+    changed = (contract.get("required") is not req["require_contract"]
+               or contract.get("required_roles") != req["required_contract_roles"]
+               or rc.get("required_review_roles") != req["required_review_roles"])
+    contract.update(required=req["require_contract"], required_roles=req["required_contract_roles"])
+    rc["required_review_roles"] = req["required_review_roles"]
+    for key in ("require_independent_review", "require_independent_acceptance"):
+        changed |= rc.get(key) is not req[key]
+        rc[key] = req[key]
+    validate_mode_invariants(state)
+    return changed
+
+
 def init_task(
     folder: str,
     *,
     title: str,
     requirement: str,
-    mode: str = "standard",
+    mode: str | None = None,
+    mode_source: str | None = None,
+    mode_reason: str | None = None,
     task_id: str | None = None,
     in_scope: list[str] | None = None,
     out_of_scope: list[str] | None = None,
@@ -676,9 +830,14 @@ def init_task(
     required_review_roles: list[str] | None = None,
     review_verify_budget: int = DEFAULT_REVIEW_VERIFY_BUDGET,
 ) -> dict[str, Any]:
-    if mode not in VALID_MODES:
-        raise TeamError(f"协作模式非法：{mode!r}（可选：{', '.join(VALID_MODES)}）", 1)
+    mode, selection = resolve_task_mode(mode, mode_source=mode_source, mode_reason=mode_reason)
+    req_rev_roles = _roles([] if required_review_roles is None else required_review_roles, ALLOWED_VERIFIER_ROLES)
+    req_contract_roles = _roles([] if required_contract_roles is None else required_contract_roles, VALID_ROLES)
 
+    # Establish the shared lock file before a newly created task can be previewed.
+    if not os.path.exists(dir_leases_lock_path()):
+        with file_lock(dir_leases_lock_path()):
+            pass
     with file_lock(project_lock_path(folder)):
         tid = task_id or _next_task_id_unlocked(folder)
         tdir = task_dir(folder, tid)
@@ -697,27 +856,19 @@ def init_task(
         global_rules = discover_global_rules()
         project_rules = discover_project_rules(folder)
 
-        req_accept = require_independent_acceptance if require_independent_acceptance is not None else (mode == "full")
-        req_rev_roles = (
-            [r.upper() for r in required_review_roles]
-            if required_review_roles is not None
-            else (["PR", "TR"] if mode == "full" else [])
-        )
-        req_contract_roles = (
-            [r.upper() for r in required_contract_roles]
-            if required_contract_roles is not None
-            else (["FE", "BE"] if mode in ("standard", "full") else [])
-        )
-
         now = utc_now_iso()
         req_clean = requirement.strip()
         ledger: dict[str, Any] = {"next_seq": 1, "issues": []}
         state: dict[str, Any] = {
-            "schema_version": "1.1",
+            "schema_version": "1.2",
+            "snapshot_schema_version": SNAPSHOT_SCHEMA_VERSION,
             "task_id": tid,
             "title": title.strip() or tid,
             "folder": os.path.realpath(folder),
             "mode": mode,
+            "mode_version": 1,
+            "mode_selection": selection,
+            "mode_history": [{"version": 1, "from": None, "to": mode, "reason": selection["reason"], "at": now}],
             "state": "created",
             "requirement": req_clean,
             "requirement_version": 1,
@@ -744,7 +895,6 @@ def init_task(
                 "version": 0,
                 "history": [],
                 "adopted_by": {},
-                "required": mode in ("standard", "full"),
                 "required_roles": req_contract_roles,
             },
             "sessions": {},
@@ -753,6 +903,7 @@ def init_task(
             "workspaces": {},
             "review_control": {
                 "full_reviews_done": {},
+                "review_records": {},
                 "review_verdicts": {},
                 "review_snapshots_by_role": {},
                 "latest_review_snapshot": None,
@@ -760,9 +911,8 @@ def init_task(
                 "latest_verify_verdict": "",
                 "verify_rounds": 0,
                 "verify_budget": review_verify_budget,
-                "require_independent_review": mode in ("standard", "full"),
                 "required_review_roles": req_rev_roles,
-                "require_independent_acceptance": req_accept,
+                "require_independent_acceptance": require_independent_acceptance,
                 "independent_acceptance_done": False,
                 "independent_acceptance_session": "",
                 "acceptance_verdict": "",
@@ -781,6 +931,7 @@ def init_task(
             },
         }
 
+        _apply_mode_requirements(state)
         brief_md = render_brief_markdown(tid, title, req_clean, state)
         os.makedirs(os.path.join(tdir, "runs"), exist_ok=True)
         os.makedirs(os.path.join(tdir, "evidence"), exist_ok=True)
@@ -796,6 +947,7 @@ def render_brief_markdown(task_id: str, title: str, requirement: str, state: dic
         f"# {task_id}: {title}",
         "",
         f"- **协作模式**：`{state['mode']}`",
+        f"- **模式版本**：`v{state.get('mode_version', 1)}`",
         f"- **需求版本**：`v{state['requirement_version']}`",
         f"- **项目目录**：`{state['folder']}`",
         f"- **代码基线**：branch=`{state['baseline'].get('branch') or 'N/A'}`, head=`{(state['baseline'].get('head') or '')[:12]}`, digest=`{state['baseline']['snapshot_digest']}`",
@@ -947,10 +1099,97 @@ def invalidate_stale_acs_for_changes(
     return stale_ids
 
 
+def _snapshot_has_ignored_entries(snap: Any) -> bool:
+    if not isinstance(snap, dict):
+        return False
+    entries = snap.get("entries")
+    if not isinstance(entries, dict):
+        return False
+    return any(isinstance(v, dict) and v.get("status") == "!!" for v in entries.values())
+
+
+def _migrate_legacy_snapshots_unlocked(state: dict[str, Any]) -> bool:
+    """Idempotently normalize legacy v1 snapshots (containing `!!` entries) to v2 code-only snapshots without bumping code_change_seq."""
+    baseline = state.get("baseline")
+    base_snap = baseline.get("snapshot") if isinstance(baseline, dict) else None
+    last_snap = state.get("latest_snapshot")
+    rc = state.get("review_control")
+    snaps_by_role = rc.get("review_snapshots_by_role") if isinstance(rc, dict) else None
+
+    needs_migration = (
+        int(state.get("snapshot_schema_version") or 1) < SNAPSHOT_SCHEMA_VERSION
+        or _snapshot_has_ignored_entries(base_snap)
+        or _snapshot_has_ignored_entries(last_snap)
+        or (
+            isinstance(snaps_by_role, dict)
+            and any(
+                isinstance(rec, dict) and _snapshot_has_ignored_entries(rec.get("snapshot"))
+                for rec in snaps_by_role.values()
+            )
+        )
+    )
+    if not needs_migration:
+        return False
+
+    if isinstance(baseline, dict):
+        baseline.setdefault("preexisting_ignored_dirs", [])
+        if isinstance(base_snap, dict):
+            legacy_ign = [
+                k for k, v in (base_snap.get("entries") or {}).items()
+                if isinstance(v, dict) and v.get("status") == "!!"
+            ]
+            if legacy_ign:
+                merged_pre = sorted(set(baseline.get("preexisting_ignored") or []) | set(legacy_ign))
+                baseline["preexisting_ignored"] = merged_pre
+            code_base = to_code_snapshot(base_snap)
+            baseline["snapshot"] = code_base
+            baseline["snapshot_digest"] = code_snapshot_digest(code_base)
+
+    if isinstance(last_snap, dict):
+        old_last_digest = snapshot_digest(last_snap)
+        code_last = to_code_snapshot(last_snap)
+        new_last_digest = code_snapshot_digest(code_last)
+        state["latest_snapshot"] = code_last
+        # Only rewrite latest_snapshot_digest if it matched the old snapshot (or was empty) so real tampering/drift isn't masked
+        cur_stored = state.get("latest_snapshot_digest")
+        if not cur_stored or cur_stored == old_last_digest:
+            state["latest_snapshot_digest"] = new_last_digest
+
+    if isinstance(snaps_by_role, dict):
+        rev_records = rc.get("review_records") if isinstance(rc, dict) else None
+        base_idx = {
+            "files": (baseline.get("preexisting_ignored") or []) if isinstance(baseline, dict) else [],
+            "dirs": (baseline.get("preexisting_ignored_dirs") or []) if isinstance(baseline, dict) else [],
+        }
+        for rkey, srec in snaps_by_role.items():
+            if not isinstance(srec, dict) or not isinstance(srec.get("snapshot"), dict):
+                continue
+            rsnap = srec["snapshot"]
+            old_rdigest = snapshot_digest(rsnap)
+            legacy_role_ign = [
+                k for k, v in (rsnap.get("entries") or {}).items()
+                if isinstance(v, dict) and v.get("status") == "!!"
+            ]
+            srec["ignored_index"] = _merge_ignored_indexes(
+                base_idx,
+                srec.get("ignored_index"),
+                {"files": legacy_role_ign, "dirs": []},
+            )
+            code_rsnap = to_code_snapshot(rsnap)
+            srec["snapshot"] = code_rsnap
+            if isinstance(rev_records, dict) and isinstance(rev_records.get(rkey), dict):
+                rrec = rev_records[rkey]
+                if not rrec.get("snapshot_digest") or rrec.get("snapshot_digest") == old_rdigest:
+                    rrec["snapshot_digest"] = code_snapshot_digest(code_rsnap)
+
+    state["snapshot_schema_version"] = SNAPSHOT_SCHEMA_VERSION
+    return True
+
+
 def _backfill_legacy_review_records_unlocked(state: dict[str, Any], cur_snap: dict[str, Any]) -> bool:
     """Single authoritative backfill for legacy tasks missing review_records; never borrows another role's snapshot (closes M-R6, M-04, Low 3!)."""
     rc = state.get("review_control")
-    if not isinstance(rc, dict):
+    if not isinstance(rc, dict) or not _matches_mode_version(state.get("mode_version", 1), 1):
         return False
     done_map = rc.get("full_reviews_done") or {}
     if not done_map:
@@ -960,7 +1199,7 @@ def _backfill_legacy_review_records_unlocked(state: dict[str, Any], cur_snap: di
     cur_seq = int(state.get("code_change_seq", 0))
     snaps_by_role = rc.get("review_snapshots_by_role") or {}
     base_snap = (state.get("baseline") or {}).get("snapshot")
-    base_matches_cur = isinstance(base_snap, dict) and snapshot_digest(base_snap) == snapshot_digest(cur_snap)
+    base_matches_cur = isinstance(base_snap, dict) and code_snapshot_digest(base_snap) == code_snapshot_digest(cur_snap)
     for rkey, rsess in done_map.items():
         if rkey in rev_records:
             continue
@@ -978,8 +1217,8 @@ def _backfill_legacy_review_records_unlocked(state: dict[str, Any], cur_snap: di
         snap_rec = snaps_by_role.get(rkey) or {}
         role_snap = snap_rec.get("snapshot") if isinstance(snap_rec, dict) else None
         if isinstance(role_snap, dict):
-            rec["snapshot_digest"] = snapshot_digest(role_snap)
-            delta = diff_snapshots(role_snap, cur_snap)
+            rec["snapshot_digest"] = code_snapshot_digest(role_snap)
+            delta = diff_code_snapshots(role_snap, cur_snap)
             if delta["changed_files"] or delta["head_changed"]:
                 hit = _review_impacted_files(state, rkey, rec, delta["changed_files"], delta["head_changed"])
                 if hit:
@@ -1001,13 +1240,14 @@ def _backfill_legacy_review_records_unlocked(state: dict[str, Any], cur_snap: di
 
 
 def _sync_workspace_unlocked(folder: str, state: dict[str, Any]) -> dict[str, Any]:
-    """Check real current workspace state against latest_snapshot and invalidate impacted ACs (incl. clean HEAD changes & legacy reviews)."""
-    cur_snap = snapshot(folder)
-    cur_digest = snapshot_digest(cur_snap)
+    """Check real current workspace code state against latest_snapshot and invalidate impacted ACs (incl. clean HEAD changes & legacy reviews)."""
+    migrated = _migrate_legacy_snapshots_unlocked(state)
+    cur_snap = code_snapshot(folder)
+    cur_digest = code_snapshot_digest(cur_snap)
     base_snap = (state.get("baseline") or {}).get("snapshot") or {}
     last_snap = state.get("latest_snapshot") or base_snap
-    delta_since_last = diff_snapshots(last_snap, cur_snap)
-    delta_from_baseline = diff_snapshots(base_snap, cur_snap)
+    delta_since_last = diff_code_snapshots(last_snap, cur_snap)
+    delta_from_baseline = diff_code_snapshots(base_snap, cur_snap)
 
     backfilled = _backfill_legacy_review_records_unlocked(state, cur_snap)
     newly_stale: list[str] = []
@@ -1026,13 +1266,154 @@ def _sync_workspace_unlocked(folder: str, state: dict[str, Any]) -> dict[str, An
         state["latest_snapshot"] = cur_snap
         state["latest_snapshot_digest"] = cur_digest
     return {
-        "changed": changed or backfilled,
+        "changed": changed or backfilled or migrated,
         "cur_snap": cur_snap,
         "cur_digest": cur_digest,
         "delta_since_last": delta_since_last,
         "delta_from_baseline": delta_from_baseline,
         "newly_stale_acs": newly_stale,
     }
+
+
+def _check_mode_leases(folder: str, state: dict[str, Any]) -> None:
+    if state.get("active_write_runs"):
+        raise TeamError("任务仍有活跃写入运行，暂不能升档", 2)
+    paths = {os.path.realpath(folder)}
+    for ws in (state.get("workspaces") or {}).values():
+        for key in ("work_dir", "worktree_root"):
+            if ws.get(key):
+                paths.add(os.path.realpath(ws[key]))
+    for path in paths:
+        writer, readers = has_active_dir_leases_unlocked(folder, path, include_reads=True)
+        if writer or readers:
+            raise TeamError(f"目录 {path} 存在活跃读写租约，暂不能升档", 2)
+
+
+def _invalidate_mode_approvals(state: dict[str, Any], passed: dict[str, Any]) -> list[str]:
+    rc = state["review_control"]
+    done = rc.get("full_reviews_done") or {}
+    records = rc.get("review_records") or {}
+    historical = rc.setdefault("historical_review_sessions", {})
+    prior_reviews = set(rc.get("prior_mode_review_sessions", [])) | _all_historical_review_sessions(state)
+    prior_qa = set(rc.get("prior_mode_acceptance_sessions", []))
+    prior_qa.update(rc.pop("acceptance_sessions", []))
+    prior_qa.add(_norm_session_id(rc.get("independent_acceptance_session")))
+    prior_qa.add(_norm_session_id((state.get("sessions", {}).get("QA") or {}).get("session_id")))
+    prior_qa.update(_norm_session_id(run.get("session_id")) for run in state.get("role_runs", [])
+                    if run.get("scene") == "accept")
+    for issue in state.get("issues_ledger", {}).get("issues", []):
+        prior_reviews.add(_norm_session_id(issue.get("source_session")))
+    for key, record in records.items():
+        if record.get("session_id"):
+            historical[key] = record["session_id"]
+            prior_reviews.add(_norm_session_id(record["session_id"]))
+    historical.update(done)
+    # Preserve the last per-role baseline for tasks created before per-session snapshots.
+    by_session = rc.setdefault("review_snapshots_by_session", {})
+    for key, sid in historical.items():
+        snap = (rc.get("review_snapshots_by_role") or {}).get(key)
+        if sid and snap:
+            by_session.setdefault(f"{key}@{_norm_session_id(sid)}", snap)
+    rc["prior_mode_review_sessions"] = sorted(prior_reviews - {""})
+    rc["prior_mode_acceptance_sessions"] = sorted(prior_qa - {""})
+    rc["full_reviews_done"] = {}
+    rc["review_records"] = {}
+    rc["review_verdicts"] = {k: v for k, v in (rc.get("review_verdicts") or {}).items() if v == "blocked"}
+    rc["independent_acceptance_done"] = False
+    if rc.get("acceptance_verdict") == "accepted":
+        rc["acceptance_verdict"] = ""
+    for key, old in passed.items():
+        ac = state["acceptance"][key]
+        ac.setdefault("signoff_history", []).append(old)
+        ac.update(status="stale", signed_off_by="", active_evidence_ids=[], verified_snapshot="",
+                  verified_contract_version=0, verified_requirement_version=0, verified_mode_version=0,
+                  runtime_verified="not_executed")
+    return sorted(set(done) | set(records))
+
+
+def _refresh_mode_files(tdir: str, state: dict[str, Any]) -> None:
+    files = {"brief.md": render_brief_markdown(state["task_id"], state["title"], state["requirement"], state)}
+    if os.path.isfile(os.path.join(tdir, "result.md")):
+        files["result.md"] = (f"# {state['task_id']} 交付报告已过期\n\n协作模式已升至 {state['mode']} "
+                              f"v{state['mode_version']}，请重新验收并生成报告。\n")
+    for filename, content in files.items():
+        try:
+            write_text_atomic(os.path.join(tdir, filename), content)
+        except OSError as err:
+            say(f"警告：模式升档已提交，但 {filename} 刷新失败，请以 state.json 为准：{err}")
+
+
+def upgrade_task_mode(
+    folder: str, task_id: str, to_mode: str, reason: str, *,
+    expected_mode: str | None = None, expected_mode_version: int | None = None, dry_run: bool = False,
+) -> dict[str, Any]:
+    if to_mode not in VALID_MODES or not isinstance(reason, str) or not reason.strip():
+        raise TeamError("升档必须指定有效目标模式及非空原因", 1)
+    if dry_run and not os.path.isfile(os.path.join(task_dir(folder, task_id), "state.json")):
+        raise TeamError(f"找不到任务 {task_id}", 1)
+    with (file_lock(dir_leases_lock_path()), file_lock(project_lock_path(folder)),
+          locked_task(folder, task_id) as (tdir, state, ledger)):
+        repaired = False
+        if state.get("schema_version") == "1.1":
+            # Legacy Python callers could override mandatory defaults.
+            repaired = _apply_mode_requirements(state)
+        else:
+            validate_mode_invariants(state)
+        previous, phase = state["mode"], state["state"]
+        version = state.get("mode_version", 1)
+        if expected_mode is not None and previous != expected_mode:
+            raise TeamError(f"模式冲突：预期 {expected_mode}，当前 {previous}", 2)
+        if expected_mode_version is not None and not _matches_mode_version(expected_mode_version, version):
+            raise TeamError(f"模式版本冲突：预期 v{expected_mode_version}，当前 v{version}", 2)
+        if MODE_RANK[to_mode] < MODE_RANK[previous]:
+            raise TeamError(f"禁止协作模式降档：{previous} -> {to_mode}", 1)
+
+        changed = previous != to_mode
+        invalidated_acs: list[str] = []
+        invalidated_reviews: list[str] = []
+        if changed or repaired:
+            _check_mode_leases(folder, state)
+        if changed:
+            # Capture approval data before workspace synchronization can mark it stale.
+            passed = {key: {k: v for k, v in ac.items() if k != "signoff_history"}
+                      for key, ac in state["acceptance"].items() if ac.get("status") == "passed"}
+            _sync_workspace_unlocked(folder, state)
+            now = utc_now_iso()
+            if not state.get("mode_history"):
+                legacy = "旧任务原始协作模式"
+                state["mode_selection"] = {"requested": previous, "source": "explicit", "reason": legacy}
+                state["mode_history"] = [{"version": 1, "from": None, "to": previous, "reason": legacy,
+                                          "at": state.get("created_at", now)}]
+            state.update(schema_version="1.2", mode=to_mode, mode_version=version + 1)
+            invalidated_acs = sorted(passed)
+            invalidated_reviews = _invalidate_mode_approvals(state, passed)
+            state["mode_history"].append({
+                "version": version + 1, "from": previous, "to": to_mode, "at": now,
+                "reason": reason.strip(), "previous_state": phase, "invalidated_acs": invalidated_acs,
+                "invalidated_reviews": invalidated_reviews,
+            })
+            _apply_mode_requirements(state)
+            if phase not in TASK_EXCEPTION_STATES:
+                fixing = phase == "fixing" and any(
+                    i.get("status") in ("open", "reopened", "fixed_pending_verify") and _is_blocking_issue_record(i)
+                    for i in ledger.get("issues", [])
+                )
+                state["state"] = "fixing" if fixing else "planning"
+        else:
+            # A retry must report a live gate without committing any new invalidations.
+            _sync_workspace_unlocked(folder, state)
+        gate = evaluate_completion(state, ledger)
+        if (changed or repaired) and not dry_run:
+            save_task(tdir, state, ledger)
+            if changed:
+                _refresh_mode_files(tdir, state)
+        return {
+            "task_id": task_id, "previous_mode": previous, "mode": state["mode"],
+            "mode_version": state.get("mode_version", 1), "changed": changed, "dry_run": dry_run,
+            **({"repaired": True} if repaired and not changed and not dry_run else {}),
+            "state": state["state"], "required_actions": gate["blockers"], "invalidated_acs": invalidated_acs,
+            "invalidated_reviews": invalidated_reviews, "can_complete": gate["can_complete"],
+        }
 
 
 def sync_workspace_staleness(folder: str, task_id: str) -> dict[str, Any]:
@@ -1069,6 +1450,7 @@ def update_requirement(folder: str, task_id: str, new_requirement: str, summary:
         rc["verify_rounds"] = 0
         rc["processed_verify_runs"] = []
         rc["review_snapshots_by_role"] = {}
+        rc["review_snapshots_by_session"] = {}
         rc["latest_review_snapshot"] = None
         rc["latest_review_files_dir"] = ""
         rc["independent_acceptance_done"] = False
@@ -1283,8 +1665,9 @@ def clear_legacy_conflicts(folder: str, task_id: str, note: str) -> dict[str, An
         rc.setdefault("resolved_legacy_conflicts", []).append(
             {"at": utc_now_iso(), "cleared": cleared, "note": note.strip()}
         )
-        _demote_completed_if_gate_fails(state, evaluate_completion(state, ledger))
-        save_task(tdir, state, ledger)
+        gate = evaluate_completion(state, ledger)
+        _demote_completed_if_gate_fails(state, gate)
+        save_task(tdir, state, ledger, prechecked_gate=gate)
         return {"cleared": cleared, "note": note.strip()}
 
 
@@ -1325,12 +1708,13 @@ def set_task_state(folder: str, task_id: str, new_state: str, note: str = "") ->
         sync_info = _sync_workspace_unlocked(folder, state)
         if not _is_legal_state_transition(state["state"], new_state):
             raise TeamError(f"非法状态跳转：{state['state']} -> {new_state}", 1)
+        gate: dict[str, Any] | None = None
         if new_state == "completed":
             gate = evaluate_completion(state, issues)
             if not gate["can_complete"]:
                 demoted = _demote_completed_if_gate_fails(state, gate)
                 if sync_info["changed"] or demoted:
-                    save_task(tdir, state, issues)
+                    save_task(tdir, state, issues, prechecked_gate=gate)
                 raise TeamError(
                     "确定性完成门禁未通过，拒绝标记 completed：\n- " + "\n- ".join(gate["blockers"]),
                     3,
@@ -1338,7 +1722,7 @@ def set_task_state(folder: str, task_id: str, new_state: str, note: str = "") ->
         state["state"] = new_state
         if note:
             state.setdefault("notes", []).append({"at": utc_now_iso(), "state": new_state, "note": note})
-        save_task(tdir, state)
+        save_task(tdir, state, prechecked_gate=gate)
         return dict(state)
 
 
@@ -1455,8 +1839,9 @@ def add_evidence(
                 elif result == "failed":
                     ac["runtime_verified"] = "failed"
                     ac["status"] = "failed"
-        _demote_completed_if_gate_fails(state, evaluate_completion(state, ledger))
-        save_task(tdir, state, ledger)
+        gate = evaluate_completion(state, ledger)
+        _demote_completed_if_gate_fails(state, gate)
+        save_task(tdir, state, ledger, prechecked_gate=gate)
         return record
 
 
@@ -1578,9 +1963,9 @@ def signoff_ac(
         )
     ac_u = ac_id.upper()
     with locked_task(folder, task_id) as (tdir, state, _):
+        req = validate_mode_invariants(state)
         sync_info = _sync_workspace_unlocked(folder, state)
-        rc = state.get("review_control") or {}
-        if rc.get("require_independent_acceptance"):
+        if req["require_independent_acceptance"]:
             raise TeamError("当前任务要求独立业务验收（QA），不能使用 signoff-ac 替代 `run accept`。", 1)
         if ac_u not in state.get("acceptance", {}):
             raise TeamError(f"找不到验收条件 {ac_u}", 1)
@@ -1600,6 +1985,7 @@ def signoff_ac(
         ac["verified_snapshot"] = sync_info["cur_digest"]
         ac["verified_contract_version"] = int(state["contract"].get("version", 0))
         ac["verified_requirement_version"] = int(state["requirement_version"])
+        ac["verified_mode_version"] = state.get("mode_version", 1)
         ac["signed_off_by"] = role_u
         if note:
             ac["notes"] = note
@@ -1777,6 +2163,11 @@ def _all_historical_dev_sessions(state: dict[str, Any]) -> set[str]:
     return dev_sess
 
 
+def review_sessions_by_lens(rc: dict[str, Any]) -> dict[str, str]:
+    """Resume identities, never proof of a complete review in the current mode."""
+    return {**(rc.get("historical_review_sessions") or {}), **(rc.get("full_reviews_done") or {})}
+
+
 def _all_historical_review_sessions(state: dict[str, Any]) -> set[str]:
     rev_sess: set[str] = set()
     for r in ("PR", "TR"):
@@ -1788,9 +2179,14 @@ def _all_historical_review_sessions(state: dict[str, Any]) -> set[str]:
             sid = str(run.get("session_id") or "")
             if sid:
                 rev_sess.add(_norm_session_id(sid))
-    done = state.get("review_control", {}).get("full_reviews_done") or {}
-    rev_sess.update(_norm_session_id(s) for s in done.values())
+    for field in ("full_reviews_done", "historical_review_sessions"):
+        done = state.get("review_control", {}).get(field) or {}
+        rev_sess.update(_norm_session_id(s) for s in done.values())
     return rev_sess
+
+
+def _prior_mode_session(rc: dict[str, Any], sid: str) -> bool:
+    return sid in rc.get("prior_mode_review_sessions", []) or sid in rc.get("prior_mode_acceptance_sessions", [])
 
 
 def _review_identity_error(state: dict[str, Any], role: str, sid: str, scene: str) -> str:
@@ -1800,6 +2196,7 @@ def _review_identity_error(state: dict[str, Any], role: str, sid: str, scene: st
         return f"独立评审角色 {role} 复用了历史开发会话"
     rc = state.get("review_control") or {}
     previous = [(key.split(":", 1)[0], session) for key, session in (rc.get("full_reviews_done") or {}).items()]
+    previous.extend((key.split(":", 1)[0], session) for key, session in (rc.get("historical_review_sessions") or {}).items())
     previous.extend((r.get("role", ""), r.get("session_id")) for r in state.get("role_runs", [])
                     if r.get("scene") in ("review", "verify"))
     for other, session in previous:
@@ -1942,8 +2339,9 @@ def update_issue_status(
         if note:
             issue["notes"] = (issue.get("notes", "") + f" [{status}] {note}").strip()
         issue["updated_at"] = utc_now_iso()
-        _demote_completed_if_gate_fails(state, evaluate_completion(state, ledger))
-        save_task(tdir, state, ledger)
+        gate = evaluate_completion(state, ledger)
+        _demote_completed_if_gate_fails(state, gate)
+        save_task(tdir, state, ledger, prechecked_gate=gate)
         return dict(issue)
 
 
@@ -2059,7 +2457,7 @@ def apply_verify_results_unlocked(
         if hist_key and hist_key != verify_key:
             v_by_role[hist_key] = prev_scalar
         elif not hist_key:
-            done_keys = list((rc.get("full_reviews_done") or {}).keys())
+            done_keys = list(review_sessions_by_lens(rc))
             if done_keys != [verify_key]:
                 v_by_role["_legacy"] = prev_scalar
 
@@ -2171,7 +2569,7 @@ def apply_verify_results_unlocked(
     v_by_role[verify_key] = rc["latest_verify_verdict"]
     # Clear unattributed `_legacy` scalar verdict ONLY once EVERY recorded reviewer has cleanly verified `all_verified` (closes M-02!)
     if "_legacy" in v_by_role and rc["latest_verify_verdict"] == "all_verified":
-        done_keys = list((rc.get("full_reviews_done") or {}).keys())
+        done_keys = list(review_sessions_by_lens(rc))
         if done_keys and all(v_by_role.get(k) == "all_verified" for k in done_keys):
             v_by_role.pop("_legacy", None)
     new_ingested = ingest_review_issues_unlocked(
@@ -2228,9 +2626,21 @@ def apply_acceptance_results_unlocked(
     qa_session: str,
     acceptance_payload: dict[str, Any],
     source_run_id: str = "",
+    source_mode_version: int | None = None,
     lens: str = "",
 ) -> dict[str, Any]:
     """Apply QA acceptance payload under lock with strict role, completeness, contradiction, and freshness checks."""
+    rc = state["review_control"]
+    if source_run_id and (source_run_id in rc.get("processed_acceptance_runs", [])
+                          or source_run_id in state.get("ingested_runs", {})):
+        return {"verdict": rc.get("acceptance_verdict", ""), "duplicate_run_ignored": True,
+                "requested_evidence": rc.get("requested_evidence", []), "evidence_errors": [], "ingested_issues": {}}
+    validate_mode_invariants(state)
+    mode_version = state.get("mode_version", 1)
+    if source_mode_version is None and mode_version > 1:
+        raise TeamError(f"任务已升档至 v{mode_version}，验收结果必须显式声明 source_mode_version", 1)
+    if source_mode_version is not None and not _matches_mode_version(source_mode_version, mode_version):
+        raise TeamError(f"协作模式版本漂移（v{source_mode_version} -> v{mode_version}），拒绝验收", 1)
     sync_info = _sync_workspace_unlocked(folder, state)
     cur_digest = sync_info["cur_digest"]
     contract_ver = int(state["contract"].get("version", 0))
@@ -2238,12 +2648,15 @@ def apply_acceptance_results_unlocked(
     verdict = str(acceptance_payload.get("verdict") or "")
     requested_ev = [str(x).strip() for x in (acceptance_payload.get("requested_evidence") or []) if str(x).strip()]
     evidence_errors: list[str] = []
-    rc = state["review_control"]
+    if source_run_id:
+        rc.setdefault("processed_acceptance_runs", []).append(source_run_id)
 
     qa_sess_norm = _norm_session_id(qa_session)
-    if (qa_role.strip().upper() != "QA" or not _is_real_session_id(qa_sess_norm)
+    prior_session = _prior_mode_session(rc, qa_sess_norm)
+    if (qa_role.strip().upper() != "QA" or not _is_real_session_id(qa_sess_norm) or prior_session
             or qa_sess_norm in _all_historical_dev_sessions(state) | _all_historical_review_sessions(state)):
-        reason = "独立业务验收必须由 QA 角色执行，使用与开发和评审隔离的真实会话 ID"
+        reason = ("独立业务验收复用了升档前会话，请新建会话" if prior_session
+                  else "独立业务验收必须由 QA 角色执行，使用与开发和评审隔离的真实会话 ID")
         rc.setdefault("invalid_runs", []).append(
             {
                 "run_id": source_run_id,
@@ -2334,6 +2747,7 @@ def apply_acceptance_results_unlocked(
                 ac["verified_snapshot"] = cur_digest
                 ac["verified_contract_version"] = contract_ver
                 ac["verified_requirement_version"] = req_ver
+                ac["verified_mode_version"] = mode_version
 
     # Check AC coverage completeness & preserve prior requested_evidence until genuinely resolved (closes M-07 & M-13!)
     prev_req = list(rc.get("requested_evidence") or [])
@@ -2374,6 +2788,10 @@ def apply_acceptance_results_unlocked(
         rc["requested_evidence_acs"] = []
 
     rc["independent_acceptance_done"] = True
+    rc["acceptance_mode_version"] = mode_version
+    # Public Python callers need not create bridge role_runs.
+    if qa_sess_norm not in rc.setdefault("acceptance_sessions", []):
+        rc["acceptance_sessions"].append(qa_sess_norm)
     rc["independent_acceptance_session"] = qa_sess_norm
     rc["acceptance_verdict"] = verdict
     rc["requested_evidence"] = requested_ev
@@ -2403,6 +2821,7 @@ def apply_acceptance_results(
     qa_session: str,
     acceptance_payload: dict[str, Any],
     source_run_id: str = "",
+    source_mode_version: int | None = None,
 ) -> dict[str, Any]:
     with locked_task(folder, task_id) as (tdir, state, ledger):
         res = apply_acceptance_results_unlocked(
@@ -2413,8 +2832,10 @@ def apply_acceptance_results(
             qa_session=qa_session,
             acceptance_payload=acceptance_payload,
             source_run_id=source_run_id,
+            source_mode_version=source_mode_version,
         )
-        save_task(tdir, state, ledger)
+        if not res.get("duplicate_run_ignored"):
+            save_task(tdir, state, ledger)
         return res
 
 
@@ -2434,6 +2855,13 @@ def evaluate_completion(state: dict[str, Any], ledger: dict[str, Any]) -> dict[s
     """Deterministic completion gate: strictly validates issues, verdicts, evidence, contracts, and session isolation."""
     blockers: list[str] = []
     warnings: list[str] = []
+    try:
+        req = validate_mode_invariants(state)
+    except TeamError as err:
+        blockers.append(str(err))
+        # Keep reporting independent blockers even for malformed or downgraded tasks.
+        req = mode_requirements("full")
+    mode_version = state.get("mode_version", 1)
 
     issues = ledger.get("issues") or []
     active_blocking = [
@@ -2476,7 +2904,7 @@ def evaluate_completion(state: dict[str, Any], ledger: dict[str, Any]) -> dict[s
     # Acceptance criteria coverage + strict evidence freshness & consistency check
     ac_map = state.get("acceptance") or {}
     ac_total = len(ac_map)
-    if state.get("mode") in ("standard", "full") and ac_total == 0:
+    if req["require_ac"] and ac_total == 0:
         blockers.append(f"{state.get('mode')} 模式开发任务必须定义至少一条可核验的验收标准（AC）")
 
     ac_passed = 0
@@ -2494,6 +2922,9 @@ def evaluate_completion(state: dict[str, Any], ledger: dict[str, Any]) -> dict[s
         elif st_ac == "unverified":
             ac_unverified.append(k)
         elif st_ac == "passed":
+            if not _matches_mode_version(a.get("verified_mode_version", 1), mode_version):
+                ac_stale.append(k)
+                continue
             if a.get("implemented") != "yes":
                 ac_evidence_invalid.append(f"{k} 标记通过但 implemented={a.get('implemented')}")
                 continue
@@ -2527,7 +2958,7 @@ def evaluate_completion(state: dict[str, Any], ledger: dict[str, Any]) -> dict[s
     if ac_failed:
         blockers.append(f"验收条件未通过：{', '.join(ac_failed)}")
     if ac_stale:
-        blockers.append(f"验收证据已因代码/契约/需求更新失效，需复验：{', '.join(ac_stale)}")
+        blockers.append(f"验收签核已因代码/契约/需求/模式更新失效，需复验：{', '.join(ac_stale)}")
     if ac_unverified:
         blockers.append(f"存在未验证或状态异常的验收条件：{', '.join(ac_unverified)}")
     if ac_evidence_invalid:
@@ -2538,12 +2969,12 @@ def evaluate_completion(state: dict[str, Any], ledger: dict[str, Any]) -> dict[s
     # Contract version alignment check
     contract = state.get("contract") or {}
     c_ver = int(contract.get("version", 0))
-    if contract.get("required"):
+    if req["require_contract"]:
         if c_ver <= 0:
             blockers.append("当前任务需要接口契约，但尚未建立有效契约版本（v0）")
         else:
             adopted = contract.get("adopted_by") or {}
-            req_roles = contract.get("required_roles") or []
+            req_roles = req["required_contract_roles"]
             missing_roles = [r for r in req_roles if r not in adopted]
             if missing_roles:
                 blockers.append(f"以下角色尚未确认接口契约 v{c_ver}：{', '.join(missing_roles)}")
@@ -2570,7 +3001,7 @@ def evaluate_completion(state: dict[str, Any], ledger: dict[str, Any]) -> dict[s
             blockers.append(f"历史评审角色 {previous} 与 {reviewer} 复用了相同会话 ID")
             break
 
-    if rc.get("require_independent_review"):
+    if req["require_independent_review"]:
         done_reviews = rc.get("full_reviews_done") or {}
         if not done_reviews:
             blockers.append("尚未执行必要的有效独立评审")
@@ -2579,16 +3010,26 @@ def evaluate_completion(state: dict[str, Any], ledger: dict[str, Any]) -> dict[s
             for rkey, raw_sess in done_reviews.items():
                 r_role = rkey.split(":", 1)[0].strip().upper()
                 r_sess = _norm_session_id(raw_sess)
+                record = (rc.get("review_records") or {}).get(rkey) or {}
+                missing_record = not _matches_mode_version(mode_version, 1) and (
+                    _norm_session_id(record.get("session_id")) != r_sess
+                    or record.get("status") not in ("valid", "needs_verify")
+                )
+                if missing_record or not _matches_mode_version(record.get("mode_version", 1), mode_version):
+                    blockers.append(f"独立评审 {rkey} 缺少当前模式版本的完整评审记录")
+                    continue
                 if not _is_real_session_id(r_sess):
                     blockers.append(f"独立评审 {rkey} 缺少真实独立会话 ID（不能用 run_id 或空白替代），无法证明会话隔离")
+                elif _prior_mode_session(rc, r_sess):
+                    blockers.append(f"独立评审 {rkey} 复用了升档前会话")
                 elif r_sess in dev_sessions:
                     blockers.append(f"独立评审角色 {rkey} 复用了历史开发会话（{r_sess}），违反开发与评审分离原则")
                 else:
                     role_sessions.setdefault(r_role, set()).add(r_sess)
-            req_rev_roles = [r.strip().upper() for r in (rc.get("required_review_roles") or [])]
+            req_rev_roles = req["required_review_roles"]
             missing_rev = [r for r in req_rev_roles if r not in role_sessions]
             if missing_rev:
-                blockers.append(f"完整模式缺少必要独立评审角色：{', '.join(missing_rev)}")
+                blockers.append(f"当前模式缺少必要独立评审角色：{', '.join(missing_rev)}")
             for idx_a in range(len(req_rev_roles)):
                 for idx_b in range(idx_a + 1, len(req_rev_roles)):
                     ra, rb = req_rev_roles[idx_a], req_rev_roles[idx_b]
@@ -2600,7 +3041,12 @@ def evaluate_completion(state: dict[str, Any], ledger: dict[str, Any]) -> dict[s
                             )
 
     qa_sess = _norm_session_id(rc.get("independent_acceptance_session"))
-    if rc.get("require_independent_acceptance"):
+    if rc.get("independent_acceptance_done"):
+        if _prior_mode_session(rc, qa_sess):
+            blockers.append("独立业务验收复用了升档前会话")
+        if not _matches_mode_version(rc.get("acceptance_mode_version", 1), mode_version):
+            blockers.append("独立业务验收不属于当前模式版本")
+    if req["require_independent_acceptance"]:
         if not rc.get("independent_acceptance_done"):
             blockers.append("尚未执行独立业务验收 (QA)")
         else:
@@ -2677,7 +3123,7 @@ def evaluate_completion(state: dict[str, Any], ledger: dict[str, Any]) -> dict[s
     for ws_role, ws_meta in (state.get("workspaces") or {}).items():
         if not isinstance(ws_meta, dict):
             continue
-        ws_check = inspect_workspace_unintegrated(ws_meta)
+        ws_check = inspect_workspace_unintegrated(ws_meta, mode="gate")
         if ws_check.get("error"):
             blockers.append(f"隔离工作区 {ws_role} 状态异常：{ws_check['error']}")
         elif ws_check.get("unintegrated"):
@@ -2743,7 +3189,7 @@ def check_complete_live(folder: str, task_id: str) -> dict[str, Any]:
         gate = evaluate_completion(state, ledger)
         demoted = _demote_completed_if_gate_fails(state, gate)
         if sync_info["changed"] or demoted:
-            save_task(tdir, state, ledger)
+            save_task(tdir, state, ledger, prechecked_gate=gate)
         return gate
 
 
@@ -2754,7 +3200,7 @@ def resume_check(folder: str, task_id: str) -> dict[str, Any]:
         gate = evaluate_completion(state, ledger)
         demoted = _demote_completed_if_gate_fails(state, gate)
         if sync_info["changed"] or demoted:
-            save_task(tdir, state, ledger)
+            save_task(tdir, state, ledger, prechecked_gate=gate)
         open_issues = [
             i for i in ledger.get("issues", []) if i.get("status") in ("open", "reopened", "fixed_pending_verify")
         ]
@@ -2762,6 +3208,7 @@ def resume_check(folder: str, task_id: str) -> dict[str, Any]:
             "task_id": task_id,
             "state": state["state"],
             "mode": state["mode"],
+            "mode_version": state.get("mode_version", 1),
             "workspace_changed_since_baseline": sync_info["delta_from_baseline"]["changed_files"],
             "workspace_changed_since_last": sync_info["delta_since_last"]["changed_files"],
             "head_changed": sync_info["delta_from_baseline"]["head_changed"],
@@ -2782,7 +3229,7 @@ def render_delivery_report(folder: str, task_id: str) -> str:
         gate = evaluate_completion(state, ledger)
         demoted = _demote_completed_if_gate_fails(state, gate)
         if sync_info["changed"] or demoted:
-            save_task(tdir, state, ledger)
+            save_task(tdir, state, ledger, prechecked_gate=gate)
         issues = ledger.get("issues") or []
 
         def count_sev(sev: str) -> tuple[int, int, int]:

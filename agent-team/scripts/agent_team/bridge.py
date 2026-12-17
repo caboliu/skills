@@ -45,7 +45,9 @@ from .scenes import (
 from .schema_utils import load_schema, parse_and_validate_structured_output
 from .tasks import (
     _is_blocking_issue_record,
+    _matches_mode_version,
     _norm_session_id,
+    _prior_mode_session,
     _review_identity_error,
     _sync_workspace_unlocked,
     acquire_dir_lease_unlocked,
@@ -56,20 +58,40 @@ from .tasks import (
     load_task,
     locked_task,
     release_dir_lease_unlocked,
+    review_sessions_by_lens,
     save_task,
     task_dir,
+    validate_mode_invariants,
     verify_dir_lease_unlocked,
 )
 from .workspace import (
+    _merge_ignored_indexes,
     check_file_ownership,
+    code_snapshot_digest,
     collect_incremental_diff_since,
     collect_scoped_diff,
     diff_snapshots,
+    externalize_ignored_entries,
+    materialize_audit_snapshot,
+    policy_digest,
     resolve_project_context,
+    resolve_snapshot_policy,
     save_dirty_file_snapshots,
     snapshot,
     snapshot_digest,
+    to_code_snapshot,
+    validate_snapshot_policy,
 )
+
+
+def _audit_manifest_path(prep: dict[str, Any]) -> str:
+    """Derive trusted externalized audit manifest path solely from run_id and task/temp runs_dir."""
+    runs_dir = (
+        os.path.join(prep["task_dir"], "runs")
+        if prep.get("task_id") and prep.get("task_dir")
+        else os.path.join(tempfile.gettempdir(), "agent-team-runs")
+    )
+    return os.path.join(runs_dir, f"{prep['run_id']}.audit.json.gz")
 
 
 def _infer_role(scene: dict[str, Any], explicit_role: str | None, lens: str = "") -> str:
@@ -84,6 +106,36 @@ def _infer_role(scene: dict[str, Any], explicit_role: str | None, lens: str = ""
     if scene["id"] in ("implement", "plan"):
         return "BE"
     return scene.get("role") or "BE"
+
+
+def _verify_resume(rc: dict[str, Any], ledger: dict[str, Any], role: str, lens: str,
+                   resume: str | None) -> tuple[str, str | None]:
+    candidates = {k: v for k, v in review_sessions_by_lens(rc).items() if k.startswith(role + ":")}
+    pending: dict[str, set[str]] = {}
+    if resume == "auto":
+        for issue in ledger.get("issues", []):
+            sid = _norm_session_id(issue.get("source_session"))
+            if issue.get("status") != "fixed_pending_verify" or issue.get("source_role") != role or not sid:
+                continue
+            origin = issue.get("source_lens")
+            key = f"{role}:{origin or 'default'}"
+            if not origin:
+                known = [*(rc.get("historical_review_sessions") or {}).items(), *candidates.items()]
+                key = next((k for k, v in known if k.startswith(role + ":") and _norm_session_id(v) == sid), key)
+            pending.setdefault(key, set()).add(sid)
+    keys = candidates.keys() | pending.keys()
+    if not lens and len(keys) > 1:
+        raise TeamError("该角色有多个评审视角，请用 --lens 指定本次复核视角", 1)
+    if not lens and keys:
+        inferred = next(iter(keys)).split(":", 1)[1]
+        lens = "" if inferred == "default" else inferred
+    if resume == "auto":
+        key = f"{role}:{lens or 'default'}"
+        sessions = pending.get(key, set())
+        if len(sessions) > 1:
+            raise TeamError(f"{key} 待复核问题来自多个会话，请显式指定 --resume <session_id>", 1)
+        resume = next(iter(sessions), candidates.get(key)) or None
+    return lens, resume
 
 
 def prepare_run(
@@ -145,6 +197,7 @@ def prepare_run(
     tissues: dict[str, Any] | None = None
     ownership: dict[str, list[str]] | None = None
     prepared_code_change_seq: int | None = None
+    needs_full_diff = False
     real_proj = os.path.realpath(resolved_project_dir)
 
     # Single nested critical section: dir_leases_lock -> task_lock! Covers ALL physical exec_folder runs regardless of --project-dir or --task-id (closes H-01, H4-R1, M-R3!)
@@ -184,8 +237,9 @@ def prepare_run(
 
                     ownership = (lock_state.get("ownership") or {}).get(eff_role)
 
+                    rc = lock_state["review_control"]
+                    version = lock_state.get("mode_version", 1)
                     if scene["id"] == "verify" and not force:
-                        rc = lock_state.get("review_control") or {}
                         if int(rc.get("verify_rounds", 0)) >= int(rc.get("verify_budget", 2)):
                             raise TeamError(
                                 f"任务 {resolved_task_id} 已达针对性复核预算上限（{rc['verify_rounds']}/{rc['verify_budget']} 轮），"
@@ -194,21 +248,25 @@ def prepare_run(
                             )
 
                     if scene["id"] == "verify":
-                        done = lock_state["review_control"].get("full_reviews_done") or {}
-                        candidates = {k: v for k, v in done.items() if k.startswith(eff_role + ":")}
-                        if not lens and len(candidates) > 1:
-                            raise TeamError("该角色有多个评审视角，请用 --lens 指定本次复核视角", 1)
-                        if not lens and candidates:
-                            lens = next(iter(candidates)).split(":", 1)[1]
-                            if lens == "default":
-                                lens = ""
-                        if resume_session == "auto":
-                            resume_session = candidates.get(f"{eff_role}:{lens or 'default'}") or None
+                        lens, resume_session = _verify_resume(rc, lock_issues, eff_role, lens, resume_session)
+
+                    if scene["id"] in ("review", "accept") and not _matches_mode_version(version, 1):
+                        # A verify or unsuccessful run does not establish a full-scope baseline.
+                        if scene["id"] == "review":
+                            current = (rc.get("full_reviews_done") or {}).get(f"{eff_role}:{lens or 'default'}")
+                        else:
+                            current = rc.get("independent_acceptance_done") and rc.get("independent_acceptance_session")
+                        needs_full_diff = not current or _prior_mode_session(rc, current)
 
                     if resume_session == "auto":
                         prev = (lock_state.get("sessions") or {}).get(eff_role) or {}
-                        prev_sid = str(prev.get("session_id") or "")
+                        prev_sid = _norm_session_id(prev.get("session_id"))
                         prev_exec = str(prev.get("exec_folder") or "")
+                        if scene["id"] in ("review", "accept") and (
+                            needs_full_diff or not _matches_mode_version(prev.get("mode_version", 1), version)
+                            or _prior_mode_session(rc, prev_sid)
+                        ):
+                            prev_sid = ""
                         if prev_sid and scene["write"] and prev_exec and os.path.realpath(prev_exec) != exec_folder:
                             say(
                                 f"角色 {eff_role} 上次会话（{prev_sid}）绑定在旧目录 {prev_exec}，与当前可写目录 {exec_folder} 不同；"
@@ -254,7 +312,9 @@ def prepare_run(
                      "run_id": run_id, "scene": scene["id"], "role": eff_role, "lens": lens,
                      "scene_write": scene["write"], "ownership": ownership}
     try:
-        pre_snap = snapshot(exec_folder)
+        snap_policy = resolve_snapshot_policy(exec_folder, mode="run")
+        audit_context["snapshot_policy"] = snap_policy
+        pre_snap = snapshot(exec_folder, policy=snap_policy)
         audit_context["pre_snapshot"] = pre_snap
         dirty_count = sum(e["status"] != "!!" for e in pre_snap["entries"].values())
         if scene["write"] and pre_snap["is_git"] and dirty_count and not allow_dirty and not resolved_task_id:
@@ -268,9 +328,9 @@ def prepare_run(
         raise
 
     try:
-        # Scoped diff collection: use per-role review baseline on verify (even when resuming!)
+        # A new review can supersede the role baseline while old findings still belong to their author.
         diff_info: dict[str, Any] | None = None
-        if diff_base is not None and (scene["id"] != "verify" or not tstate):
+        if diff_base is not None and not needs_full_diff and (scene["id"] != "verify" or not tstate):
             diff_info = collect_scoped_diff(
                 exec_folder,
                 diff_base=diff_base,
@@ -281,18 +341,33 @@ def prepare_run(
             rc = (tstate.get("review_control") or {}) if tstate else {}
             rev_map = rc.get("review_snapshots_by_role") or {}
             role_lens_key = f"{eff_role}:{lens or 'default'}"
-            role_rev = rev_map.get(role_lens_key) or {}
+            resume_norm = _norm_session_id(resume_session)
+            session_snaps = rc.get("review_snapshots_by_session") or {}
+            role_rev = (session_snaps.get(f"{role_lens_key}@{resume_norm}") if resume_norm else None)
+            if not role_rev:
+                cur_role_sid = _norm_session_id((rc.get("full_reviews_done") or {}).get(role_lens_key))
+                owner_sid = cur_role_sid or _norm_session_id((rc.get("historical_review_sessions") or {}).get(role_lens_key))
+                if not resume_norm or (owner_sid and owner_sid == resume_norm):
+                    role_rev = rev_map.get(role_lens_key) or {}
+                else:
+                    role_rev = {}
             prev_rev_snap = role_rev.get("snapshot")
             prev_rev_files = role_rev.get("files_dir") or None
             if prev_rev_snap:
-                diff_info = collect_incremental_diff_since(exec_folder, prev_rev_snap, prev_rev_files)
+                diff_info = collect_incremental_diff_since(
+                    exec_folder,
+                    prev_rev_snap,
+                    prev_rev_files,
+                    prev_ignored_index=role_rev.get("ignored_index"),
+                    baseline=(tstate.get("baseline") if tstate else None),
+                )
             else:
                 diff_info = collect_scoped_diff(
                     exec_folder,
                     baseline=(tstate.get("baseline") if tstate else None),
                     exclude_preexisting=bool(tstate),
                 )
-        elif scene["diff"] and not resume_session:
+        elif scene["diff"] and (not resume_session or needs_full_diff):
             diff_info = collect_scoped_diff(
                 exec_folder,
                 baseline=(tstate.get("baseline") if tstate else None),
@@ -333,6 +408,11 @@ def prepare_run(
         prompt_path = os.path.join(runs_dir, f"{run_id}.prompt.md")
         expected_out_path = os.path.join(runs_dir, f"{run_id}.output.txt")
         prep_path = os.path.join(runs_dir, f"{run_id}.prep.json")
+        audit_manifest_path = os.path.join(runs_dir, f"{run_id}.audit.json.gz")
+
+        stored_pre_snap, ext_warns = externalize_ignored_entries(pre_snap, audit_manifest_path)
+        for ew in ext_warns:
+            say(f"审计快照提示：{ew}")
 
         write_text_atomic(prompt_path, prompt)
         prep = {
@@ -358,8 +438,12 @@ def prepare_run(
             "resume_session": resume_session or "",
             "images": list(images or []),
             "ownership": ownership or {},
-            "pre_snapshot": pre_snap,
-            "pre_snapshot_digest": snapshot_digest(pre_snap),
+            "snapshot_policy": snap_policy,
+            "snapshot_policy_digest": policy_digest(snap_policy),
+            "pre_snapshot": stored_pre_snap,
+            "pre_snapshot_digest": code_snapshot_digest(pre_snap),
+            "mode": tstate["mode"] if tstate else None,
+            "mode_version": tstate.get("mode_version", 1) if tstate else None,
             "requirement_version": int(tstate.get("requirement_version", 1)) if tstate else None,
             "contract_version": int((tstate.get("contract") or {}).get("version", 0)) if tstate else None,
             "prepared_code_change_seq": prepared_code_change_seq,
@@ -487,7 +571,20 @@ def _audit_failure(prep: dict[str, Any], err: BaseException) -> None:
                     try:
                         if "pre_snapshot" not in prep:
                             raise TeamError("缺少运行前快照", 2)
-                        delta = diff_snapshots(prep["pre_snapshot"], snapshot(exec_dir))
+                        raw_pol = prep.get("snapshot_policy")
+                        audit_policy = (
+                            validate_snapshot_policy(raw_pol)
+                            if raw_pol is not None
+                            else resolve_snapshot_policy(exec_dir, mode="run")
+                        )
+                        if (
+                            raw_pol is not None
+                            and prep.get("snapshot_policy_digest")
+                            and prep["snapshot_policy_digest"] != policy_digest(audit_policy)
+                        ):
+                            raise TeamError("异常审计快照策略摘要不一致", 2)
+                        pre_snap_mat = materialize_audit_snapshot(prep["pre_snapshot"], _audit_manifest_path(prep))
+                        delta = diff_snapshots(pre_snap_mat, snapshot(exec_dir, policy=audit_policy))
                         problems, readonly, ownership = _audit_post_run_workspace(prep, delta)
                         if readonly or ownership:
                             kind = "readonly" if readonly else "ownership"
@@ -594,8 +691,18 @@ def _ingest_validated(
     task_id = prep.get("task_id")
     session_id = str(session_id or "").strip()
 
-    post_snap = snapshot(exec_folder)
-    delta = diff_snapshots(prep["pre_snapshot"], post_snap)
+    raw_pol = prep.get("snapshot_policy")
+    snap_policy = validate_snapshot_policy(raw_pol) if raw_pol is not None else resolve_snapshot_policy(exec_folder, mode="run")
+    if (
+        raw_pol is not None
+        and prep.get("snapshot_policy_digest")
+        and prep["snapshot_policy_digest"] != policy_digest(snap_policy)
+    ):
+        raise TeamError("准备记录中的快照审计策略摘要不一致，拒绝入库", 1)
+    pre_snap = materialize_audit_snapshot(prep["pre_snapshot"], _audit_manifest_path(prep))
+    post_ignored_index: dict[str, list[str]] = {}
+    post_snap = snapshot(exec_folder, policy=snap_policy, out_ignored_index=post_ignored_index)
+    delta = diff_snapshots(pre_snap, post_snap)
     problems: list[str] = list(adapter_problems or [])
     has_adapter_problems = bool(adapter_problems)
     audit_problems, readonly_violated, ownership_violated = _audit_post_run_workspace(prep, delta)
@@ -658,6 +765,7 @@ def _ingest_validated(
                         1,
                     )
 
+                validate_mode_invariants(tstate)
                 write_text_atomic(prep["expected_output_path"], raw_answer)
 
                 # Sync real workspace state against latest_snapshot BEFORE overwriting latest_snapshot (prevents H04 swallowing edits!)
@@ -670,7 +778,13 @@ def _ingest_validated(
                 )
 
                 # Detect requirement/contract drift (handles v0 -> v1 accurately via `is not None`)
-                version_drifted = False
+                mode_version = tstate.get("mode_version", 1)
+                prepared_version = prep.get("mode_version", 1)
+                mode_drifted = (not _matches_mode_version(prepared_version, mode_version)
+                                or prep.get("mode", tstate["mode"]) != tstate["mode"])
+                version_drifted = mode_drifted
+                if mode_drifted:
+                    problems.append(f"协作模式版本漂移（v{prepared_version} -> v{mode_version}），结果已过期")
                 if prep.get("requirement_version") is not None and int(tstate.get("requirement_version", 1)) != int(prep["requirement_version"]):
                     problems.append(
                         f"执行期间需求版本已变更（v{prep['requirement_version']} -> v{tstate['requirement_version']}），结果已过期"
@@ -682,8 +796,13 @@ def _ingest_validated(
                     )
                     version_drifted = True
 
-                if session_id:
+                rc = tstate["review_control"]
+                reused_session = scene_id in ("review", "accept") and (
+                    _prior_mode_session(rc, session_id) or _prior_mode_session(rc, _norm_session_id(prep.get("resume_session")))
+                )
+                if session_id and not mode_drifted and not reused_session:
                     tstate.setdefault("sessions", {})[role] = {
+                        "mode_version": mode_version,
                         "engine": prep["engine"],
                         "member": prep["member"],
                         "model": display_model,
@@ -700,6 +819,7 @@ def _ingest_validated(
                         "at": utc_now_iso(),
                         "scene": scene_id,
                         "role": role,
+                        "mode_version": prepared_version,
                         "lens": prep.get("lens", ""),
                         "engine": prep["engine"],
                         "member": prep["member"],
@@ -729,10 +849,9 @@ def _ingest_validated(
                     "verify": "fixing",
                     "accept": "accepting",
                 }
-                if scene_id in scene_phase_map and tstate.get("state") != "completed":
+                if not mode_drifted and scene_id in scene_phase_map and tstate.get("state") != "completed":
                     tstate["state"] = scene_phase_map[scene_id]
 
-                rc = tstate["review_control"]
                 cur_lens = str(prep.get("lens") or "")
                 lens_mismatch = False
                 if scene_id == "review" and structured and not schema_errors:
@@ -743,8 +862,10 @@ def _ingest_validated(
                         problems.append(f"评审返回视角（{payload_lens}）与请求视角（{cur_lens}）不一致")
                         lens_mismatch = True
 
-                identity_violated = False
-                if scene_id == "review":
+                identity_violated = reused_session
+                if reused_session:
+                    problems.append(f"{scene_id} 复用了升档前会话，请新建会话")
+                elif scene_id == "review":
                     identity_error = _review_identity_error(tstate, role, session_id, scene_id)
                     if identity_error:
                         problems.append(identity_error)
@@ -791,21 +912,44 @@ def _ingest_validated(
                             verdict = str(structured.get("verdict") or "")
                             rc.setdefault("review_verdicts", {})[review_key] = verdict
                             if verdict != "blocked":
+                                prev_review_sid = _norm_session_id((rc.get("full_reviews_done") or {}).get(review_key))
+                                prev_role_snap = (rc.get("review_snapshots_by_role") or {}).get(review_key)
+                                if prev_role_snap and prev_review_sid and prev_review_sid != session_id:
+                                    rc.setdefault("review_snapshots_by_session", {}).setdefault(
+                                        f"{review_key}@{prev_review_sid}", prev_role_snap
+                                    )
                                 rc.setdefault("full_reviews_done", {})[review_key] = session_id
                                 rev_snap_dir = os.path.join(tdir, "review_snapshots", run_id)
-                                _, snap_warns = save_dirty_file_snapshots(exec_folder, post_snap, rev_snap_dir)
+                                post_code_snap = to_code_snapshot(post_snap)
+                                _, snap_warns = save_dirty_file_snapshots(exec_folder, post_code_snap, rev_snap_dir)
                                 for sw in snap_warns:
                                     say(f"评审快照提示：{sw}")
-                                snap_rec = {"snapshot": post_snap, "files_dir": rev_snap_dir}
+                                base_obj = tstate.get("baseline") or {}
+                                prev_role_idx = (prev_role_snap or {}).get("ignored_index")
+                                merged_ign_idx = _merge_ignored_indexes(
+                                    {
+                                        "files": base_obj.get("preexisting_ignored") or [],
+                                        "dirs": base_obj.get("preexisting_ignored_dirs") or [],
+                                    },
+                                    prev_role_idx,
+                                    post_ignored_index,
+                                )
+                                snap_rec = {
+                                    "snapshot": post_code_snap,
+                                    "files_dir": rev_snap_dir,
+                                    "ignored_index": merged_ign_idx,
+                                }
                                 rc.setdefault("review_snapshots_by_role", {})[review_key] = snap_rec
+                                rc.setdefault("review_snapshots_by_session", {})[f"{review_key}@{session_id}"] = snap_rec
                                 rc.setdefault("review_records", {})[review_key] = {
                                     "role": role,
+                                    "mode_version": mode_version,
                                     "lens": cur_lens or "default",
                                     "session_id": session_id,
                                     "code_change_seq": int(prep.get("prepared_code_change_seq") or 0)
                                     if code_changed_during_run
                                     else int(tstate.get("code_change_seq", 0)),
-                                    "snapshot_digest": snapshot_digest(post_snap),
+                                    "snapshot_digest": code_snapshot_digest(post_code_snap),
                                     "status": "needs_verify" if code_changed_during_run else "valid",
                                     "stale_files": ["代码在评审执行期间发生变化"] if code_changed_during_run else [],
                                     "updated_at": utc_now_iso(),
@@ -876,16 +1020,37 @@ def _ingest_validated(
                                 ):
                                     # Advance review snapshot ONLY when verify cleanly passes with zero blocking new issues (closes M-R4 / M7!)
                                     rev_snap_dir = os.path.join(tdir, "review_snapshots", run_id)
-                                    _, snap_warns = save_dirty_file_snapshots(exec_folder, post_snap, rev_snap_dir)
+                                    post_code_snap = to_code_snapshot(post_snap)
+                                    _, snap_warns = save_dirty_file_snapshots(exec_folder, post_code_snap, rev_snap_dir)
                                     for sw in snap_warns:
                                         say(f"复核快照提示：{sw}")
-                                    snap_rec = {"snapshot": post_snap, "files_dir": rev_snap_dir}
-                                    rc.setdefault("review_snapshots_by_role", {})[verify_key] = snap_rec
+                                    base_obj = tstate.get("baseline") or {}
+                                    session_snaps = rc.setdefault("review_snapshots_by_session", {})
+                                    sess_snap_key = f"{verify_key}@{session_id}"
+                                    prev_role_idx = ((rc.get("review_snapshots_by_role") or {}).get(verify_key) or {}).get("ignored_index")
+                                    merged_ign_idx = _merge_ignored_indexes(
+                                        {
+                                            "files": base_obj.get("preexisting_ignored") or [],
+                                            "dirs": base_obj.get("preexisting_ignored_dirs") or [],
+                                        },
+                                        prev_role_idx,
+                                        (session_snaps.get(sess_snap_key) or {}).get("ignored_index"),
+                                        post_ignored_index,
+                                    )
+                                    snap_rec = {
+                                        "snapshot": post_code_snap,
+                                        "files_dir": rev_snap_dir,
+                                        "ignored_index": merged_ign_idx,
+                                    }
+                                    session_snaps[sess_snap_key] = snap_rec
+                                    current = (rc.get("full_reviews_done") or {}).get(verify_key)
+                                    if not current or current == session_id:
+                                        rc.setdefault("review_snapshots_by_role", {})[verify_key] = snap_rec
                                     if needs_rec_restore:
                                         rec["status"] = "valid"
                                         rec["stale_files"] = []
                                         rec["code_change_seq"] = int(tstate.get("code_change_seq", 0))
-                                        rec["snapshot_digest"] = snapshot_digest(post_snap)
+                                        rec["snapshot_digest"] = code_snapshot_digest(post_code_snap)
                                         rec["verified_by_run_id"] = run_id
                                         rec["updated_at"] = utc_now_iso()
                         elif scene_id == "accept":
@@ -898,6 +1063,7 @@ def _ingest_validated(
                                 lens=cur_lens,
                                 acceptance_payload=structured,
                                 source_run_id=run_id,
+                                source_mode_version=prepared_version,
                             )
                             if ingestion_summary.get("evidence_errors"):
                                 problems.extend(str(e) for e in ingestion_summary["evidence_errors"][:3])

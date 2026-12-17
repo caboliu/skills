@@ -22,7 +22,7 @@ from .constants import (
     SCENE_NAME_RE,
     VALID_EFFORTS,
     VALID_KINDS,
-    VALID_MODES,
+    VALID_MODE_POLICIES,
     VALID_ROLES,
 )
 from .errors import TeamError
@@ -107,10 +107,13 @@ def default_config() -> dict[str, Any]:
         "version": "1.1",
         "settings": {
             "default_host": "antigravity",
-            "default_mode": "standard",
+            "default_mode": "auto",
+            "default_mode_explicit": False,
             "max_parallel": DEFAULT_MAX_PARALLEL,
             "review_verify_budget": DEFAULT_REVIEW_VERIFY_BUDGET,
             "global_rules_paths": discover_global_rules(),
+            "snapshot_ignore_dirs": [],
+            "snapshot_ignore_globs": [],
         },
         "members": {},
         "tested": {},
@@ -156,7 +159,10 @@ def load_config(required: bool = True) -> dict[str, Any]:
             raise TeamError(f"配置文件必须是 JSON 对象：{path}", 1)
         cfg = default_config()
         cfg["version"] = raw.get("version", "1.1")
-        cfg["settings"].update(raw.get("settings") or {})
+        settings = raw.get("settings", {})
+        if not isinstance(settings, dict):
+            raise TeamError("配置 settings 必须为 JSON 对象", 1)
+        cfg["settings"].update(settings)
         cfg["members"] = dict(raw.get("members") or {})
         cfg["tested"] = dict(raw.get("tested") or {})
         merged_roles = default_roles_config()
@@ -414,10 +420,18 @@ def configure_role(
         return dict(rc)
 
 
+def default_mode_policy(settings: dict[str, Any]) -> tuple[str, bool]:
+    policy = settings.get("default_mode", "auto")
+    if policy not in VALID_MODE_POLICIES:
+        raise TeamError(f"配置 default_mode 非法：{policy!r}", 1)
+    return policy, policy == "light" and settings.get("default_mode_explicit") is not True
+
+
 def set_default_mode(mode: str) -> None:
-    if mode not in VALID_MODES:
-        raise TeamError(f"未知协作模式：{mode!r}（可选：{', '.join(VALID_MODES)}）", 1)
+    if mode not in VALID_MODE_POLICIES:
+        raise TeamError(f"未知协作模式：{mode!r}（可选：{', '.join(VALID_MODE_POLICIES)}）", 1)
     with file_lock(config_lock_path()):
         cfg = load_config(required=False)
         cfg["settings"]["default_mode"] = mode
+        cfg["settings"]["default_mode_explicit"] = True
         save_config(cfg)

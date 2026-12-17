@@ -7,7 +7,7 @@ Commands:
   reset                                 Clear config and runtime state (preserves tasks and custom scenes)
   member <name> <kind> <cmd...> [...]   Register or update a custom CLI/ACP member
   role <PM|FE|BE|PR|TR|QA> [...]        Configure a role's member, model, effort, or engine
-  mode <light|standard|full>            Set default collaboration mode
+  mode <auto|light|standard|full>       Set default collaboration policy
   models <member>                       List available models for supported members
   test <member>                         Run isolated probe against a specific CLI member
 
@@ -15,7 +15,7 @@ Commands:
   prepare <scene> <folder> <task>       Prepare pre-snapshot & Context Pack (for native subagents)
   ingest <prep_json> <output_or_file>   Audit post-snapshot, validate schema & record native subagent run
 
-  task init|list|status|resume|set-state|update-requirement|contract|adopt-contract|add-evidence|signoff-ac|issue|check-complete|report
+  task init|upgrade-mode|list|status|resume|set-state|update-requirement|contract|adopt-contract|add-ac|add-evidence|signoff-ac|issue|resolve-invalid|release-write-lock|check-complete|report
   workspace create|integrate|cleanup|clear-legacy-conflicts
 """
 
@@ -42,6 +42,7 @@ from agent_team.config import (
     config_path,
     configure_role,
     data_dir,
+    default_mode_policy,
     detect_host,
     load_config,
     newest_path,
@@ -50,7 +51,7 @@ from agent_team.config import (
     scan_and_setup,
     set_default_mode,
 )
-from agent_team.constants import RECURSION_MARK, VERSION
+from agent_team.constants import CALLER_MODE_SOURCES, RECURSION_MARK, VALID_MODE_POLICIES, VALID_MODES, VERSION
 from agent_team.errors import TeamError, say
 from agent_team.fs_utils import build_child_env, file_lock, read_json, read_text_utf8, utc_now_iso
 from agent_team.scenes import list_scenes
@@ -78,12 +79,14 @@ from agent_team.tasks import (
     update_contract,
     update_issue_status,
     update_requirement,
+    upgrade_task_mode,
 )
 from agent_team.workspace import (
     cleanup_isolated_workspace,
     create_isolated_workspace,
     inspect_workspace_unintegrated,
     integrate_isolated_workspace,
+    load_custom_snapshot_ignores,
 )
 
 
@@ -118,15 +121,32 @@ def cmd_setup(_args: argparse.Namespace) -> None:
 
 
 def cmd_show(args: argparse.Namespace) -> None:
-    cfg = load_config(required=True)
+    cfg = load_config(required=False)
     host = detect_host(cfg, args.me)
     scenes = list_scenes()
+    policy, legacy_light = default_mode_policy(cfg["settings"])
+    fallback = "standard" if policy == "auto" or legacy_light else None
     if args.json:
-        _print_json({"host": host, "config": cfg, "scenes": scenes})
+        _print_json({"host": host, "config": cfg, "scenes": scenes, "cli_fallback_mode": fallback})
         return
-    print(f"Agent Team {VERSION} | 当前宿主：{host or '未识别'} | 默认模式：{cfg['settings'].get('default_mode', 'standard')}")
+    print(f"Agent Team {VERSION} | 当前宿主：{host or '未识别'} | 默认模式策略：{policy}")
+    if fallback:
+        print(f"无 PM 判定上下文时 CLI 回退模式：{fallback}")
+    if legacy_light:
+        print("旧配置 light 未显式确认，如需保持 light，请重新执行 team.py mode light")
     print(f"配置路径：{config_path()}")
     print(f"数据目录：{data_dir()}")
+    try:
+        custom_dirs, custom_globs = load_custom_snapshot_ignores()
+    except TeamError:
+        custom_dirs, custom_globs = [], []
+    if custom_dirs or custom_globs:
+        print(
+            "自定义快照忽略："
+            + (f"dirs={', '.join(custom_dirs)}" if custom_dirs else "dirs=无")
+            + " | "
+            + (f"globs={', '.join(custom_globs)}" if custom_globs else "globs=无")
+        )
     print("\n【成员列表】")
     for name, m in cfg["members"].items():
         t = cfg["tested"].get(name)
@@ -348,6 +368,8 @@ def cmd_task(args: argparse.Namespace) -> None:
             title=args.title,
             requirement=req,
             mode=args.mode,
+            mode_source=args.mode_source,
+            mode_reason=args.mode_reason,
             task_id=args.task_id,
             in_scope=args.in_scope or [],
             out_of_scope=args.out_of_scope or [],
@@ -357,7 +379,14 @@ def cmd_task(args: argparse.Namespace) -> None:
             require_independent_acceptance=args.require_acceptance,
             review_verify_budget=args.verify_budget,
         )
-        _print_json({"task_id": out["task_id"], "task_dir": out["task_dir"], "mode": out["state"]["mode"], "state": out["state"]["state"]})
+        st = out["state"]
+        _print_json({"task_id": out["task_id"], "task_dir": out["task_dir"], "mode": st["mode"],
+                     "mode_version": st["mode_version"], "mode_selection": st["mode_selection"], "state": st["state"]})
+    elif sub == "upgrade-mode":
+        _print_json(upgrade_task_mode(
+            args.folder, args.task_id, to_mode=args.to, reason=args.reason, expected_mode=args.expected_mode,
+            expected_mode_version=args.expected_mode_version, dry_run=args.dry_run,
+        ))
     elif sub == "list":
         _print_json(list_tasks(args.folder))
     elif sub == "status":
@@ -369,6 +398,8 @@ def cmd_task(args: argparse.Namespace) -> None:
                 "title": st["title"],
                 "task_dir": tdir,
                 "mode": st["mode"],
+                "mode_version": st.get("mode_version", 1),
+                "mode_selection": st.get("mode_selection"),
                 "state": st["state"],
                 "requirement_version": st.get("requirement_version", 1),
                 "contract": st["contract"],
@@ -569,7 +600,7 @@ def cmd_workspace(args: argparse.Namespace) -> None:
                             f"拒绝清理角色 {role} 的隔离工作区：只读运行 {rdesc} 正在持有该工作区读租约。",
                             1,
                         )
-                    ws_check = inspect_workspace_unintegrated(ws_meta)
+                    ws_check = inspect_workspace_unintegrated(ws_meta, mode="cleanup")
                     uc = st.get("review_control", {}).get("unresolved_conflicts")
                     has_role_conflict = isinstance(uc, dict) and bool(uc.get(role))
                     if ws_check.get("unintegrated") or has_role_conflict:
@@ -633,8 +664,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_role.add_argument("--effort")
     p_role.add_argument("--engine", choices=["native", "cli"])
 
-    p_mode = sub.add_parser("mode", help="Set default collaboration mode")
-    p_mode.add_argument("mode", choices=["light", "standard", "full"])
+    p_mode = sub.add_parser("mode", help="Set default collaboration mode policy")
+    p_mode.add_argument("mode", choices=list(VALID_MODE_POLICIES))
 
     p_models = sub.add_parser("models", help="Inspect member model options")
     p_models.add_argument("member")
@@ -682,7 +713,9 @@ def build_parser() -> argparse.ArgumentParser:
     ti.add_argument("folder")
     ti.add_argument("--title", required=True)
     ti.add_argument("--requirement", required=True)
-    ti.add_argument("--mode", default="standard", choices=["light", "standard", "full"])
+    ti.add_argument("--mode", default=None, choices=list(VALID_MODE_POLICIES))
+    ti.add_argument("--mode-source", metavar="{" + ",".join(CALLER_MODE_SOURCES) + "}")
+    ti.add_argument("--mode-reason")
     ti.add_argument("--task-id")
     ti.add_argument("--in-scope", action="append")
     ti.add_argument("--out-of-scope", action="append")
@@ -692,6 +725,16 @@ def build_parser() -> argparse.ArgumentParser:
     ti.add_argument("--ownership-json")
     ti.add_argument("--require-acceptance", action="store_true", default=None)
     ti.add_argument("--verify-budget", type=int, default=2)
+
+    tu = tsub.add_parser("upgrade-mode", help="Upgrade a task's collaboration mode")
+    tu.add_argument("folder")
+    tu.add_argument("task_id")
+    # Let task validation report downgrades (including --to light) with exit code 1.
+    tu.add_argument("--to", required=True, metavar="{standard,full}")
+    tu.add_argument("--reason", required=True)
+    tu.add_argument("--expected-mode", choices=list(VALID_MODES))
+    tu.add_argument("--expected-mode-version", type=int)
+    tu.add_argument("--dry-run", action="store_true")
 
     tl = tsub.add_parser("list")
     tl.add_argument("folder")

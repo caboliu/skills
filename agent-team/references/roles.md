@@ -4,7 +4,7 @@
 
 | 角色 | 名称 | 默认引擎 | 默认成员 | 默认模型 | 核心职责 |
 |---|---|---|---|---|---|
-| `PM` | 项目负责人 | `native` | 主会话 | Gemini 4 Neon | 用户沟通、任务边界、契约协调、进度推进、最终交付 |
+| `PM` | 项目负责人 | `native` | 主会话 | Gemini 4 Neon | 用户沟通、自动选档与升档判定、任务边界、契约协调、进度推进、最终交付 |
 | `FE` | 产品及前端工程师 | `native` | Antigravity Subagent / 主会话 | Gemini 4 Neon | 产品流程、UI/交互、前端实现与前端自检 |
 | `BE` | 技术架构及后端工程师 | `cli` | `codex` | GPT 6.3 Astra | 架构设计、数据模型、核心业务规则、事务并发与后端测试 |
 | `PR` | 产品及前端评审员 | `native` | Antigravity 只读 Subagent | Gemini 4 Neon | 独立新会话执行前端专业评审与后端产品支持评审 |

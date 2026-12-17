@@ -12,7 +12,7 @@
 
 ## 2. 问题分类与严重度解耦
 
-- **分类**：`new_defect`（本次缺陷）、`missing_requirement`（需求遗漏）、`regression`（关联回归）、`legacy_issue`（历史问题）、`optimization`（优化建议）、`false_positive`（误报）、`needs_confirmation`（待确认）。
+- **评审输出分类（严格对应 `schemas/*.json` 枚举）**：`new_defect`（本次缺陷）、`missing_requirement`（需求遗漏）、`regression`（关联回归）、`legacy_issue`（历史问题）、`optimization`（优化建议）、`needs_confirmation`（待确认）。误报不作为评审输出 `category`，而是在核实后将问题账本状态（`status`）流转为 `false_positive`。
 - **等级**：`P0`（数据丢失/严重越权/重大业务错误，必阻塞）、`P1`（核心功能错误/重大需求遗漏，必阻塞）、`P2`（一般缺陷/边界异常，按验收影响判断）、`P3`（体验/维护建议，默认不阻塞）。
 - **优先级规则**：任务边界与验收标准高于等级——明确需求遗漏即使被标为 `P2`，只要 `category=missing_requirement` 或 `blocks_delivery=true`，门禁依然阻塞。
 
@@ -26,6 +26,7 @@
 - 使用 `verify --resume auto` 恢复原评审会话。同一角色已完成多个视角的评审时，须指定 `--lens`。快照按角色和视角保存，缺少旧文件副本或副本摘要不符时跳过展开，保留人工核对提示。任务复核优先使用对应视角的快照，未建立快照时使用任务基线。
 - 只有原角色和原会话可关闭本轮已标记 `fixed_pending_verify` 的问题。复开或进入新修复轮次后，历史通过记录和旧准备文件均不能关单。同次复核重复报告同一问题时拒绝关单。
 - 只读违规、归属违规或身份冲突须通过 `task resolve-invalid` 核实处理。只有角色、场景、视角均相同的合规运行才能取代之前的结构错误、适配器失败或版本漂移记录。
+- **模式升档后的评审与复核衔接**：执行 `task upgrade-mode` 后，当前模式完整评审与独立验收须使用全新隔离会话（按新 `mode_version` 重新取得资格，升档前 `prepare` 的旧清单与旧会话均不能混入新模式资格）；同时程序会按会话独立保留历史评审快照与会话映射，使升档前遗留的未闭环问题仍可由原评审员通过 `verify --resume auto` 获取真实修复 Diff 并复核（同一角色视角存在多个待复核来源会话时，需显式 `--resume <session_id>`）；升档绝不清零 `verify_rounds`、预算上限、`invalid_runs` 或既有阻塞裁决。
 
 ## 5. 防无限评审四道阀
 

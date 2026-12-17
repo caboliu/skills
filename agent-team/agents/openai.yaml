@@ -1,6 +1,6 @@
 interface:
   display_name: "Agent Team"
   short_description: "Multi-model collaborative engineering team skill with role isolation, task boundaries, structured review, and deterministic acceptance."
-  default_prompt: "Use Agent Team to coordinate multi-model planning, parallel frontend/backend development, independent read-only review, targeted verification, and evidence-backed business acceptance."
+  default_prompt: "Use Agent Team directly with your requirement (auto mode selection by default, or specify light/standard/full) to coordinate multi-model planning, parallel frontend/backend development, independent read-only review, targeted verification, and evidence-backed business acceptance."
 policy:
   allow_implicit_invocation: true

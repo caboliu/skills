@@ -101,7 +101,8 @@ flowchart TD
 AI 执行完初始化与自检（耗时不到 1 秒，会自动扫描本机已安装的 AI CLI 并生成独立配置 `~/.config/agent-team/config.json`）后，你会看到类似下面的反馈：
 
 ```text
-Agent Team 1.1.0 | 当前宿主：antigravity | 默认模式：standard
+Agent Team 1.1.0 | 当前宿主：antigravity | 默认模式策略：auto
+无 PM 判定上下文时 CLI 回退模式：standard
 配置路径：C:\Users\<你>\.config\agent-team\config.json
 数据目录：C:\Users\<你>\.local\share\agent-team
 
@@ -133,13 +134,20 @@ Agent Team 1.1.0 | 当前宿主：antigravity | 默认模式：standard
 
 > 角色和模型完全解耦：以后有新模型发布，只需改配置替换对应角色的模型，流程无需改动。
 
-### 3.2 三档协作模式（按任务复杂度按需启用）
+### 3.2 默认 `auto` 自动选档与三档执行模式
+
+日常使用时**不需要先记或纠结选哪个模式**——新安装默认采用 **`auto` 自动选档策略**，你直接描述需求即可，由 `PM` 先区分“只读动作（咨询/方案/评审）”与“开发风险”，自动落到下面三档之一并在开工前**一句话告知**。若你在 CLI 中省略 `--mode`，系统按**已保存配置 `settings.default_mode`** 解析：已保存 `full` 或新确认的 `light` 直接按该档位建档；仅当配置为 `auto` 或旧版未显式确认的 `light` 时保守回退到 `standard`（旧版 `light` 会在 `stderr` 提示重新执行 `team.cmd mode light` 确认）。
 
 | 模式 | 适用场景 | 团队组织方式 | 消耗 |
 |---|---|---|---|
-| **`light`（轻量）** | 局部 Bug、文案/样式微调、临时咨询、单次只读代码审查 | 主助手直接执行，按需调用另一个模型提供意见或评审 | 低 |
-| **`standard`（标准，默认）** | 常规新功能、普通前后端协作、新增单个业务页面 | `PM` 兼任 `FE`、`codex` 负责 `BE`，独立评审 + 证据签核（高风险时开 `QA`） | 中 |
-| **`full`（完整）** | 跨模块复杂业务（ERP/MES/PMS）、库存/订单/资金、改库、原型同步、重要版本发版前验收 | `PM` 专职协调，6 个角色全隔离，必须执行双独立评审、交叉评审与 `QA` 全新会话验收 | 高 |
+| **`light`（轻量）** | 局部 Bug、文案/样式微调、临时咨询、单次只读代码审查 | 主助手直接执行，按需调用另一个模型提供意见或评审（有升档可能的代码修改优先先建轻量档） | 低 |
+| **`standard`（标准，`auto` 回退默认）** | 常规新功能、普通前后端协作、新增单个业务页面 | `PM` 兼任 `FE`、`codex` 负责 `BE`，独立评审 + 证据签核（高风险时开 `QA`） | 中 |
+| **`full`（完整）** | 跨模块复杂业务（ERP/MES/PMS）、库存/订单/资金、改库、核心权限/事务/并发、原型同步、重要版本发版前验收 | `PM` 专职协调，6 个角色全隔离，必须执行双独立评审、交叉评审与 `QA` 全新会话验收 | 高 |
+
+> **不知道选哪个 / 中途发现改大了怎么办？**
+> - **直接提需求**：拿不准就别指定模式，交给 `PM` 判断；影响面不清时 `PM` 会先做只读调查或 `plan` 再定档。
+> - **单向升档**：`light` / `standard` 做到一半发现要改表结构或跨模块时，可通过 `task upgrade-mode` 单向升到 `standard` / `full`（自动收紧门禁、保留历史问题与有效原始证据）；已建档任务禁止降档，防止规避评审或 `QA`。
+> - **限档冲突保护**：如果你明确要求“只用轻量模式”，但代码核查命中 `full` 高风险，主助手会先暂停并向你说明风险，由你确认升档或缩小改动范围。
 
 ### 3.3 六个核心动作与五个评审视角
 
@@ -169,9 +177,20 @@ Agent Team 1.1.0 | 当前宿主：antigravity | 默认模式：standard
 
 ## 四、8 大高频实战剧本（直接复制就能用）
 
-日常使用时，在 Antigravity 会话中直接输入 **`/agent-team` + 你的需求**，或者直接用自然语言开口即可。
+日常使用时，在 Antigravity 会话中直接输入 **`/agent-team` + 你的需求**（无需提前指定档位，默认自动选档），或者直接用自然语言开口即可。
 
-### 剧本 1：常规前后端功能开发（默认 `standard` 模式）
+### 剧本 0：拿不准选哪个模式时（直接提需求，自动选档）
+
+**直接这样发：**
+> `/agent-team 给采购单列表增加按供应商筛选和导出功能，顺便确认一下会不会影响现有入库逻辑。`
+
+**接下来会自动发生什么：**
+1. 主助手先只读核查影响面，判定属于常规前后端功能（`standard`）还是涉及核心库存一致性的高风险改动（`full`），用一句话告知你档位后直接开工。
+2. 如推进中发现实际影响超出预期，主助手通过 `task upgrade-mode` 单向升档并补齐对应评审与 `QA` 门禁。
+
+---
+
+### 剧本 1：常规前后端功能开发（`standard` 模式）
 
 **直接这样发：**
 > `/agent-team 用标准模式开发「采购分批入库」功能：支持多次入库、实时扣减剩余可入库数量、超量时给出明确提示。请先明确验收标准和接口契约，前后端分工开发、联调、独立评审并完成验收。`
@@ -269,7 +288,7 @@ Agent Team 1.1.0 | 当前宿主：antigravity | 默认模式：standard
 |---|---|---|
 | 初始化配置 | “帮我初始化 agent-team” | `team.cmd setup` |
 | 查看成员/角色/模式 | “看看 agent-team 当前配置” | `team.cmd show` |
-| 切换默认协作模式 | “把默认模式改成 full” | `team.cmd mode full` |
+| 切换默认协作策略 | “把默认策略改成 auto / full” | `team.cmd mode <auto\|light\|standard\|full>` |
 | 更换某角色的模型 | “把后端 BE 换成 claude” | `team.cmd role BE --member claude --effort high` |
 | 探活某个外部 CLI | “测一下 codex 能不能调通” | `team.cmd test codex` |
 | 查看可用模型清单 | “查一下 codex 有哪些模型” | `team.cmd models codex` |
@@ -281,9 +300,10 @@ Agent Team 1.1.0 | 当前宿主：antigravity | 默认模式：standard
 | 查看当前项目任务列表 | `team.cmd task list <项目目录>` |
 | 查看任务状态与阻塞项 | `team.cmd task status <项目目录> <TASK-001>` |
 | 断点恢复核查 | `team.cmd task resume <项目目录> <TASK-001>` |
+| 任务中途单向升档 | `team.cmd task upgrade-mode <项目目录> <TASK-001> --to full --reason "涉及库存与订单一致性" [--dry-run]` |
 | 补录验收条件（0-AC 恢复） | `team.cmd task add-ac <项目目录> <TASK-001> --ac "AC-01\|场景\|预期\|backend/**"` |
 | 登记真实运行证据 | `team.cmd task add-evidence <项目目录> <TASK-001> --ac AC-01 --kind unit_test --summary "6/6通过" --command "pytest"` |
-| Standard 模式签核 AC | `team.cmd task signoff-ac <项目目录> <TASK-001> AC-01 --reviewer TR --evidence EV-001` |
+| Standard 模式签核 AC | `team.cmd task signoff-ac <项目目录> <TASK-001> --ac AC-01 --reviewer TR --evidence EV-001` |
 | 运行确定性完成门禁 | `team.cmd task check-complete <项目目录> <TASK-001>` |
 | 生成交付报告 | `team.cmd task report <项目目录> <TASK-001>` |
 | 创建 / 整合 / 清理隔离工作区 | `team.cmd workspace create\|integrate\|cleanup <项目目录> <TASK-001> <FE\|BE>` |
@@ -341,6 +361,6 @@ Agent Team 1.1.0 | 当前宿主：antigravity | 默认模式：standard
 | 独立业务验收 | `/agent-team 用全新会话做独立业务验收，逐项核实 AC 和运行证据` |
 | 断点继续/查进度 | `/agent-team 查一下当前协作进度，继续把剩余阻塞项收尾` |
 
-**CLI 退出码含义**：`0` = 成功 / 门禁通过 · `1` = 参数/规则/权限错误 · `2` = 外部工具/环境异常 · `3` = 完成门禁未通过或工作区存在合并冲突（正常业务阻断）。
+**CLI 退出码含义**：`0` = 命令执行成功（注：`task upgrade-mode` / `--dry-run` 成功执行时即使返回 `can_complete=false` 仍退出 `0`，需查看返回 JSON 中的 `changed` / `repaired` / `dry_run` / `can_complete` / `required_actions`） · `1` = 参数/规则/权限错误（含非法降档、空 `--reason`、矛盾 `--mode-source`） · `2` = 外部工具/环境异常、CLI 缺少必填参数、或并发冲突（如 `--expected-mode-version` 过期、活跃读写租约阻塞） · `3` = 完成门禁（`check-complete`）未通过、护栏审计失败或工作区存在合并冲突（正常业务阻断）。
 
 > 更多架构细节与规范文档请参阅：[SKILL.md](../SKILL.md) · [DESIGN-V1.1.md](DESIGN-V1.1.md) · [roles.md](../references/roles.md) · [workflow.md](../references/workflow.md) · [boundaries.md](../references/boundaries.md) · [review.md](../references/review.md) · [acceptance.md](../references/acceptance.md)
