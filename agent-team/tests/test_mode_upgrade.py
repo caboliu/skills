@@ -26,7 +26,7 @@ class ModeUpgradeTests(ModeFixture):
         if not self.cfg.exists():
             config.scan_and_setup()
         return bridge.prepare_run(folder=self.folder, task_id=self.args[1], task_text="check", scene_name=scene,
-                                  role=role, lens=lens, to_member="antigravity-native", **kwargs)
+                                  role=role, lens=lens, to_member="antigravity-native", host="antigravity", **kwargs)
 
     def ingest(self, prep, sid="tr", payload=None):
         if payload is None:

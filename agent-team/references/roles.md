@@ -13,6 +13,19 @@
 
 所有角色与具体模型解耦，可随时通过 `team.py role <ROLE> --member ... --model ... --effort ...` 调整。
 
+## 模型选择和推理深度
+
+未指定成员、角色、模型且未续聊的 ask、plan 及无任务、无视角的单次 review 根据宿主优先选择另一模型，Codex 优先 agy，Antigravity 或 Claude 优先 Codex，再按场景候选查找可执行成员。只有本机同系成员可用时说明限制。FE、PR 在 Antigravity 使用原生桥接，在其他宿主默认经 agy 调用。明确指定的成员、已固定的角色和原始会话不得静默改派。用 `--me` 纠正宿主，`--to` 点名成员。绑定任务时恢复原会话，跨成员冲突须停止核实。独立运行续聊时显式携带原成员和会话 ID。
+
+推理深度按本次指定、明确角色偏好、成员偏好、场景默认值依次解析。改派时不沿用另一成员的模型参数。新配置 ask 和 verify 默认 medium，已建档 light 的 implement 也使用 medium，其他场景 high。复杂复核可加 `--effort high`。已有明确偏好继续生效。模型是否支持参数以适配器及实际客户端为准。
+
+### 调整角色或升级旧配置
+
+- `role BE --model default` 清空角色模型覆盖，保留成员配置和已有绑定。`role BE --auto` 恢复默认成员、引擎和模型，保留推理深度。旧版只记录 pinned，无法区分历史绑定原因，需要恢复自动选择时显式使用 --auto。
+- `role PR --engine cli` 绑定外部 agy，`role PR --engine native` 绑定原生成员。显式绑定 native 时请在 Antigravity 使用，或用 `role PR --auto` 恢复按宿主选择。引擎和成员冲突会被拒绝。自定义模型须由对应客户端支持。
+- 派发前本地检查命令路径、上次探测和冷却状态。失效的自动候选会跳过。指定成员不可用时先核实安装，再执行 `test <成员>`。原会话必须继续使用原成员。
+- `setup` 提示 1.1 配置中现有的 high 覆盖。`setup --migrate` 在配置旁备份为 `config.json.<时间戳>.bak`，保留原设置并更新为 1.2 配置格式。迁移时可加 `--reset-effort roles.BE --reset-effort members.codex` 仅清除点名的 high。已迁移后不重复清除。程序补丁版本为 1.2.1。
+
 ## 2. 双负责人机制
 
 - **Gemini（项目与产品负责人）**：把握用户真实诉求、页面与交互体验、任务边界拆解、前后端协调与交付把关。

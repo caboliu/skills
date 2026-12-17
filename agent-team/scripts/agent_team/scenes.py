@@ -229,6 +229,7 @@ def build_context_pack_manifest(
     role: str = "",
     lens: str = "",
     resume: bool = False,
+    review_session: str | None = None,
 ) -> tuple[str, list[str]]:
     """Build compact Context Pack Manifest including original requirement, contract, AC, and safe evidence."""
     created_attachments: list[str] = []
@@ -358,6 +359,11 @@ def build_context_pack_manifest(
             i
             for i in issues_ledger.get("issues", [])
             if i.get("status") in ("open", "fixed_pending_verify", "reopened", "needs_decision")
+            and (scene["id"] != "verify" or (
+                (not role or i.get("source_role") in (None, "", role))
+                and (not lens or i.get("source_lens") in (None, "", lens))
+                and (not review_session or i.get("source_session") in (None, "", review_session))
+            ))
         ]
         if open_items:
             lines.append("\n### 当前待处理/待复核问题清单")

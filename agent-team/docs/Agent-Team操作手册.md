@@ -1,6 +1,6 @@
 # Agent Team 多模型协同研发插件操作手册
 
-> **版本**：V1.1 | **适用对象**：新入职研发同学、首次使用 `agent-team` 的开发者、技术负责人  
+> **版本**：V1.2.1 | **适用对象**：新入职研发同学、首次使用 `agent-team` 的开发者、技术负责人
 > **适用客户端**：Antigravity（默认主入口）、Codex、Claude Code 及 ACP 兼容工具  
 > **系统要求**：Windows 10/11、macOS 或 Linux；Python 3.11+（推荐 3.12+，零第三方依赖）；Git
 
@@ -11,7 +11,7 @@
 1. [5 分钟认识 Agent Team](#一5-分钟认识-agent-team)
 2. [环境准备与一句话安装（让 AI 帮你装）](#二环境准备与一句话安装让-ai-帮你装)
 3. [核心概念速览（新手只需记住 4 件事）](#三核心概念速览新手只需记住-4-件事)
-4. [8 大高频实战剧本（直接复制就能用）](#四8-大高频实战剧本直接复制就能用)
+4. [9 个高频实战剧本（直接复制就能用）](#四9-个高频实战剧本直接复制就能用)
 5. [日常协作最佳实践](#五日常协作最佳实践)
 6. [常用配置与运维命令速查](#六常用配置与运维命令速查)
 7. [常见问题排查（FAQ）](#七常见问题排查faq)
@@ -90,25 +90,27 @@ flowchart TD
 
 > `请帮我安装 agent-team 插件，GitHub 仓库地址是 https://github.com/caboliu/skills （插件在里面的 agent-team 子目录）。请安装到当前 AI 客户端的全局 skills 目录（如果我也会用 Codex，请一并装到 Codex 的全局 skills 目录）。注意：Windows 下顶层目录请保持为真实文件夹、不要把顶层整体做成 Junction，以确保能识别 /agent-team 斜杠命令。安装完成后请执行 setup 和 show 帮我完成初始化与环境自检，并把结果告诉我。`
 
-#### 方式 B：开发者联动安装（修改本地源码立即生效）
+#### 方式 B：开发者联动安装（仅联接的子目录自动更新）
 
 如果你平时会在本地拉取仓库持续改插件源码，同样直接跟 AI 助手说一句即可（把路径换成你的本地仓库路径）：
 
-> `请帮我以开发者联动方式安装 agent-team，仓库地址是 https://github.com/caboliu/skills ，我的本地目录在 <填你的本地路径>\agent-team 。请确保本地改源码后插件立即生效，同时 Windows 下顶层 skills 目录保持真实文件夹（复制 SKILL.md、agents.json 等顶层文件，仅将 scripts/references/scenes/schemas/docs 子目录联接到本地仓库），保证 /agent-team 斜杠命令正常识别。装完后帮我执行 setup 和 show 验证。`
+> `请帮我以开发者联动方式安装 agent-team，仓库地址是 https://github.com/caboliu/skills ，我的本地目录在 <填你的本地路径>\agent-team 。请确保修改联接目录内的源码后插件立即生效，同时 Windows 下顶层 skills 目录保持真实文件夹（复制 SKILL.md、agents.json 等顶层文件，仅将 scripts/references/scenes/schemas/docs 子目录联接到本地仓库），保证 /agent-team 斜杠命令正常识别。装完后帮我执行 setup 和 show 验证。`
+
+顶层文件仍需单独更新。独立安装使用源码中的 `scripts/sync_skill.py` 检查并同步，开发者联接目录不适用该脚本。
 
 ### 2.3 确认安装成功
 
-AI 执行完初始化与自检（耗时不到 1 秒，会自动扫描本机已安装的 AI CLI 并生成独立配置 `~/.config/agent-team/config.json`）后，你会看到类似下面的反馈：
+AI 执行完初始化与自检（自动扫描本机已安装的 AI CLI 并生成独立配置 `~/.config/agent-team/config.json`）后，你会看到类似下面的反馈：
 
 ```text
-Agent Team 1.1.0 | 当前宿主：antigravity | 默认模式策略：auto
+Agent Team 1.2.1 | 当前宿主：antigravity | 默认模式策略：auto
 无 PM 判定上下文时 CLI 回退模式：standard
 配置路径：C:\Users\<你>\.config\agent-team\config.json
 数据目录：C:\Users\<你>\.local\share\agent-team
 
 【团队角色】
-- PM / FE / PR -> antigravity-native (gemini-4-neon, high)
-- BE / TR / QA -> codex (gpt-6.3-astra, high)
+- PM / FE / PR -> antigravity-native (gemini-4-neon, 场景默认)
+- BE / TR / QA -> codex (gpt-6.3-astra, 场景默认)
 ```
 
 > **安装后只需注意 2 件事**：
@@ -161,7 +163,7 @@ Agent Team 1.1.0 | 当前宿主：antigravity | 默认模式策略：auto
 
 ### 3.4 确定性完成门禁与安全红线
 
-任务最终能否标为**「已完成」**，不是由某个模型“自己觉得行了”说了算，而是由 Python 状态机（`task check-complete`）逐项硬校验。出现以下任一情况，系统会**强制拦截**并给出具体阻塞原因：
+`task check-complete` 会逐项检查交付条件。出现以下任一情况，系统会**强制拦截**并给出具体阻塞原因：
 
 - 存在未整合的隔离工作区改动（含 Monorepo 同级目录改动或 Git 暂存区 `AD`/`AM`/`MM` 未同步内容）；
 - `standard` / `full` 开发任务未定义验收条件（AC 数为 0）；
@@ -175,7 +177,7 @@ Agent Team 1.1.0 | 当前宿主：antigravity | 默认模式策略：auto
 
 ---
 
-## 四、8 大高频实战剧本（直接复制就能用）
+## 四、9 个高频实战剧本（直接复制就能用）
 
 日常使用时，在 Antigravity 会话中直接输入 **`/agent-team` + 你的需求**（无需提前指定档位，默认自动选档），或者直接用自然语言开口即可。
 
@@ -208,7 +210,7 @@ Agent Team 1.1.0 | 当前宿主：antigravity | 默认模式策略：auto
 **适用**：库存、订单、财务金额、状态机改造、跨模块联动、改表结构。
 
 **直接这样发：**
-> `/agent-team 用完整模式完成库存扣减与分批入库重构：先让 Gemini 和 GPT 分别独立出方案再对照统一；定好接口契约后，用隔离工作区并行开发、串行整合联调；做双模型专业独立评审与前后端交叉评审，修完所有阻塞问题后新开 GPT-C 独立业务验收。不要自动提交代码。`
+> `/agent-team 用完整模式完成库存扣减与分批入库重构：先让 Gemini 和 GPT 分别独立出方案再对照统一；定好接口契约后，用隔离工作区并行开发、串行整合联调；做双模型专业独立评审与前后端交叉评审，修完所有阻塞问题后新开 QA 会话独立验收。不要自动提交代码。`
 
 **你只需要做**：在方案存在业务取舍时拍板，在最终验收报告出来后确认是否提交代码。
 
@@ -262,7 +264,7 @@ Agent Team 1.1.0 | 当前宿主：antigravity | 默认模式策略：auto
 
 ## 五、日常协作最佳实践
 
-1. **提需求时顺手说清 3 件事，返工率立降 80%**
+1. **提需求时说清 3 件事，减少返工**
    - **明确边界**：本次要做什么、**明确不改哪些旧模块**（例如“不动原有销售导出模块”）。
    - **业务规则**：关键计算公式、状态流转、异常拦截口径（例如“超量入库直接拒绝，不允许负库存”）。
    - **项目规范**：如果项目里有 `AGENTS.md`、`DESIGN.md` 或 OpenAPI 文档，主助手会自动继承，无需你反复粘贴。
@@ -293,7 +295,35 @@ Agent Team 1.1.0 | 当前宿主：antigravity | 默认模式策略：auto
 | 探活某个外部 CLI | “测一下 codex 能不能调通” | `team.cmd test codex` |
 | 查看可用模型清单 | “查一下 codex 有哪些模型” | `team.cmd models codex` |
 
+#### 恢复自动调度
+
+- `team.cmd role BE --model default` 清除角色模型覆盖，保留成员偏好和已有绑定。
+- `team.cmd role PR --engine cli` 绑定外部 agy。改用 `--engine native` 则绑定 Antigravity 原生引擎。成员与引擎须兼容。
+- `team.cmd role PR --auto` 恢复默认成员、模型和引擎，保留推理深度。旧版因修改模型而意外锁定角色时也可用此命令恢复。
+
+#### 从 1.1 配置升级
+
+先用 `team.cmd setup` 查看覆盖场景默认值的 high。使用 `team.cmd setup --migrate` 会在原配置旁生成 `config.json.<时间戳>.bak`，保留已有偏好并升级配置格式至 1.2。程序版本为 1.2.1。
+
+如需在迁移时清除指定的 high，用下面的命令代替上述迁移命令。未点名的项保持不变。
+
+```powershell
+team.cmd setup --migrate --reset-effort roles.BE --reset-effort members.codex
+```
+
 ### 6.2 任务、契约、证据与工作区管理
+
+V1.2.1 下单次咨询、方案和独立只读评审可直接调用。进入开发与评审闭环时，首次修改前建档，后续带原任务 ID。举例：
+
+```powershell
+.\scripts\team.cmd task init . --mode light --contract-scope none --cross-review --title "修复筛选" --requirement "清空筛选后恢复列表"
+```
+
+- `--cross-review` 要求 PR、TR 独立执行 cross 评审。针对性复核按角色和视角各有两轮默认预算。满足要求即可结束，非阻塞建议单独记录。
+- 无共享接口用 none，涉及接口用 shared，重复指定 `--contract-role` 可设置至少两个参与方。详见 [契约](../references/contracts.md)。
+- 未指派的咨询、方案和无任务、无视角的单次评审优先选择另一模型。已建档评审保留角色分工。系统自动识别宿主，误识别时使用 `--me codex` 或 `--me antigravity`。新配置下 ask、verify、已建档 light 的 implement 默认 medium，其余 high。角色及成员已有偏好优先。
+- 开发方执行专项自检，整合后由主助手统一安排全量验证。有效结果可共享，不能只凭快照一致推断测试仍然有效。交付报告分别显示自然经过时间、外部 CLI 和调用前后审计快照耗时。
+
 
 | 目的 | 对应 CLI 命令 |
 |---|---|
@@ -340,6 +370,10 @@ Agent Team 1.1.0 | 当前宿主：antigravity | 默认模式策略：auto
 
 ### Q5：为什么报告里有时显示 `model: gpt-6.3-astra (unverified)`？
 - 部分 CLI（如当前版本的 Codex CLI / `agy` CLI）在 JSON 输出流里未显式回传服务端实际执行的模型名。为坚持**不伪造证据**原则，程序诚实标注 `(unverified)`，不影响正常功能。
+
+#### 已绑定的成员不可用怎么办？
+
+派发前会检查命令路径、最近一次探测结果与冷却状态。请先检查安装、登录及权限，再执行 `team.cmd test antigravity` 或 `team.cmd test codex`。指定成员和续聊会话不能静默换人。
 
 ### Q6：如何升级或临时停用 `agent-team`？
 - **升级**：直接对当前 AI 助手说 **“帮我从 `https://github.com/caboliu/skills` 拉取最新版的 `agent-team` 并更新已安装的插件”**（配置文件和历史任务存放在用户数据目录，升级不会丢失任何历史记录）。

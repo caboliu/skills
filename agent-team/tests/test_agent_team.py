@@ -103,6 +103,8 @@ for i, a in enumerate(args):
         sandbox = args[i + 1].split("=", 1)[1].strip('"')
 
 behavior = {behavior!r}
+if behavior == "review_issues" and is_resume:
+    behavior = "verify_fixed_with_noise"
 if behavior == "fail":
     sys.stderr.write("simulated quota error\\n")
     sys.exit(2)
@@ -414,7 +416,6 @@ for line in sys.stdin:
     def test_07_full_end_to_end_lifecycle_and_deterministic_gate(self) -> None:
         scan_and_setup()
         add_member("codex-review", "codex", [sys.executable, self._create_mock_codex("review_issues")], model="gpt-6.3-astra", effort="high")
-        add_member("codex-verify", "codex", [sys.executable, self._create_mock_codex("verify_fixed_with_noise")], model="gpt-6.3-astra", effort="medium")
         add_member("codex-qa", "codex", [sys.executable, self._create_mock_codex("accept_pass")], model="gpt-6.3-astra", effort="high")
 
         # 1. Init Full Task
@@ -443,7 +444,7 @@ for line in sys.stdin:
         confirm_contract_adoption(self.repo_dir, tid, "FE", 1)
 
         # 3. Native Subagent two-phase bridge for FE (prepare -> edit -> ingest)
-        fe_prep = prepare_run(scene_name="implement", folder=self.repo_dir, task_text="实现前端入库页", task_id=tid, role="FE")
+        fe_prep = prepare_run(scene_name="implement", folder=self.repo_dir, task_text="实现前端入库页", task_id=tid, role="FE", host="antigravity")
         self.assertEqual(fe_prep["engine"], "native")
         _write(os.path.join(self.repo_dir, "frontend", "receipt.ts"), "export const remaining = (a: number, b: number) => Math.max(0, a - b);\n")
         fe_res = ingest_run(fe_prep, raw_answer="完成前端自检", session_id="ag-fe-conv-1")
@@ -451,7 +452,7 @@ for line in sys.stdin:
         self.assertEqual(fe_res["changed_files"], ["frontend/receipt.ts"])
 
         # 4. Native read-only Subagent PR review via bridge (prepare -> ingest)
-        pr_prep = prepare_run(scene_name="review", folder=self.repo_dir, task_text="产品评审", task_id=tid, role="PR", lens="product")
+        pr_prep = prepare_run(scene_name="review", folder=self.repo_dir, task_text="产品评审", task_id=tid, role="PR", lens="product", host="antigravity")
         pr_json = json.dumps({
             "verdict": "pass",
             "lens": "product",
@@ -503,7 +504,7 @@ for line in sys.stdin:
             task_text="复核 BUG-001",
             task_id=tid,
             role="TR",
-            to_member="codex-verify",
+            effort="medium",
             resume_session="auto",
         )
         self.assertTrue(ver_res["schema_valid"])

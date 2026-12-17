@@ -249,11 +249,15 @@ def call_codex(
             args += [resume]
         args += ["-"]
 
+        env = build_child_env(member.get("env_file", ""))
+        # Standalone npm shims do not have the desktop host's registered package identity.
+        if os.path.basename(args[0]).lower() in ("codex.cmd", "codex.ps1"):
+            env.pop("CODEX_WINDOWS_REGISTERED_CORE", None)
         start = log.tell()
         returncode, stdout = _run_subprocess(
             args,
             cwd=folder,
-            env=build_child_env(member.get("env_file", "")),
+            env=env,
             stdin_data=prompt or "",
             stderr=log,
             timeout=max(1.0, deadline - time.time()),
@@ -439,6 +443,8 @@ def call_agy(
         ]
         if not write:
             args += ["--sandbox"]
+        if schema_path:
+            args += ["--json-schema", schema_path]
         if model:
             args += ["--model", model]
         if effort and not re.search(r"-(low|medium|high|xhigh|max)$", model):

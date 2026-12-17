@@ -13,8 +13,11 @@ from typing import Any
 
 from .adapters import dispatch_cli_member
 from .config import (
+    cli_unavailable,
     config_lock_path,
     data_dir,
+    detect_host,
+    select_member,
     load_config,
     load_runtime_state,
     newest_path,
@@ -23,7 +26,7 @@ from .config import (
     resolve_role_target,
     save_config,
 )
-from .constants import AUTH_ERROR_RE
+from .constants import AUTH_ERROR_RE, ROLE_DESCRIPTIONS
 from .errors import TeamError, say
 from .fs_utils import (
     file_lock,
@@ -31,7 +34,6 @@ from .fs_utils import (
     read_json,
     read_text_utf8,
     redact_secrets,
-    retry_cooldown_seconds,
     utc_now_iso,
     write_json_atomic,
     write_text_atomic,
@@ -63,6 +65,7 @@ from .tasks import (
     task_dir,
     validate_mode_invariants,
     verify_dir_lease_unlocked,
+    verify_usage,
 )
 from .workspace import (
     _merge_ignored_indexes,
@@ -148,6 +151,7 @@ def prepare_run(
     role: str | None = None,
     lens: str = "",
     to_member: str | None = None,
+    host: str | None = None,
     model: str | None = None,
     effort: str | None = None,
     resume_session: str | None = None,
@@ -167,30 +171,6 @@ def prepare_run(
     eff_role = _infer_role(scene, role, lens)
     if not re.fullmatch(r"[A-Z0-9_-]+", eff_role):
         raise TeamError("角色名称含非法字符", 1)
-    target = resolve_role_target(
-        cfg,
-        eff_role,
-        explicit_member=to_member,
-        explicit_model=model,
-        explicit_effort=effort,
-        scene_default_effort=scene["effort"],
-    )
-    member_name = target["member"]
-    member_cfg = cfg["members"][member_name]
-
-    if target["engine"] == "cli" and not force:
-        rt = load_runtime_state()
-        cooldown = retry_cooldown_seconds()
-        recent = rt["failed"].get(member_name)
-        if recent and cooldown > 0:
-            elapsed = time.time() - float(recent.get("at", 0))
-            if 0 <= elapsed < cooldown:
-                raise TeamError(
-                    f"成员 {member_name} 在 {int(elapsed)} 秒前刚失败（{recent.get('why', '未知')}），已触发防重试冷却；"
-                    "请检查原因或换其他成员（强行继续加 --force）。",
-                    2,
-                )
-
     run_id = f"run-{int(time.time() * 1000)}-{uuid.uuid4().hex}-{eff_role.lower()}-{scene['id']}"
     tdir: str | None = None
     tstate: dict[str, Any] | None = None
@@ -199,6 +179,54 @@ def prepare_run(
     prepared_code_change_seq: int | None = None
     needs_full_diff = False
     real_proj = os.path.realpath(resolved_project_dir)
+
+    def route(state: dict[str, Any] | None) -> dict[str, str]:
+        member = to_member
+        # Route only after auto-resume has resolved the original session and mode.
+        if resume_session and state:
+            saved = next((r for r in reversed(state.get("role_runs", []))
+                          if r.get("role") == eff_role and _norm_session_id(r.get("session_id")) == _norm_session_id(resume_session)
+                          and r.get("member")), None)
+            if saved:
+                if to_member and to_member != saved["member"]:
+                    raise TeamError("指定成员与原会话不匹配，请使用原成员或启动独立新会话。", 1)
+                member = saved["member"]
+        failed = load_runtime_state()["failed"]
+        solo_review = scene["id"] == "review" and not (resolved_task_id or lens or resume_session)
+        current_host = detect_host(cfg, host)
+        chosen = select_member(cfg, scene, eff_role, host=current_host, explicit=member,
+                               resume=resume_session, model=model, explicit_role=bool(role),
+                               solo_review=solo_review, failed=failed, force=force)
+        # An automatic Gemini transport change preserves custom model/effort, not native-only defaults.
+        role_cfg = cfg["roles"].get(eff_role, {})
+        transport = (not member and chosen == "antigravity" and role_cfg.get("member") == "antigravity-native")
+        effort_override = effort if effort is not None or not transport else role_cfg.get("effort") or None
+        model_override = model
+        if (transport and model is None and role_cfg.get("model")
+                and role_cfg["model"] != ROLE_DESCRIPTIONS.get(eff_role, {}).get("default_model")):
+            model_override = role_cfg["model"]
+        scene_effort = ("medium" if scene_name == "implement" and state and state["mode"] == "light"
+                        else scene["effort"])
+        target = resolve_role_target(
+            cfg,
+            eff_role,
+            explicit_member=chosen,
+            explicit_model=model_override,
+            explicit_effort=effort_override,
+            scene_default_effort=scene_effort,
+        )
+        member_name = target["member"]
+
+        if target["engine"] == "native" and current_host != "antigravity":
+            raise TeamError("当前宿主不支持原生会话。请在 Antigravity 中继续，或另开 CLI 会话。", 1)
+        if target["engine"] == "cli":
+            reason = cli_unavailable(cfg, member_name, failed, force=force)
+            if reason:
+                raise TeamError(reason, 2)
+        return target
+
+    if not resolved_task_id:
+        target = route(None)
 
     # Single nested critical section: dir_leases_lock -> task_lock! Covers ALL physical exec_folder runs regardless of --project-dir or --task-id (closes H-01, H4-R1, M-R3!)
     with file_lock(dir_leases_lock_path()):
@@ -239,16 +267,11 @@ def prepare_run(
 
                     rc = lock_state["review_control"]
                     version = lock_state.get("mode_version", 1)
-                    if scene["id"] == "verify" and not force:
-                        if int(rc.get("verify_rounds", 0)) >= int(rc.get("verify_budget", 2)):
-                            raise TeamError(
-                                f"任务 {resolved_task_id} 已达针对性复核预算上限（{rc['verify_rounds']}/{rc['verify_budget']} 轮），"
-                                "禁止无限重复评审；请核实未决问题原因并决定调整方案或交由用户裁决（强行继续加 --force）。",
-                                1,
-                            )
-
                     if scene["id"] == "verify":
                         lens, resume_session = _verify_resume(rc, lock_issues, eff_role, lens, resume_session)
+                        used = verify_usage(rc, eff_role, lens)
+                        if not force and used >= int(rc.get("verify_budget", 2)):
+                            raise TeamError(f"{eff_role}:{lens or 'default'} 已达复核预算上限（{used} 次），请核实未决问题。", 1)
 
                     if scene["id"] in ("review", "accept") and not _matches_mode_version(version, 1):
                         # A verify or unsuccessful run does not establish a full-scope baseline.
@@ -276,6 +299,7 @@ def prepare_run(
                         else:
                             resume_session = prev_sid or None
 
+                    target = route(lock_state)
                     need_save = False
                     if scene["write"]:
                         active_writes = lock_state.setdefault("active_write_runs", {})
@@ -308,13 +332,17 @@ def prepare_run(
                 release_dir_lease_unlocked(real_proj, exec_folder, run_id, write=bool(scene["write"]))
                 raise
 
+    member_name = target["member"]
+    member_cfg = cfg["members"][member_name]
     audit_context = {"folder": exec_folder, "project_dir": real_proj, "task_id": resolved_task_id,
                      "run_id": run_id, "scene": scene["id"], "role": eff_role, "lens": lens,
                      "scene_write": scene["write"], "ownership": ownership}
     try:
         snap_policy = resolve_snapshot_policy(exec_folder, mode="run")
         audit_context["snapshot_policy"] = snap_policy
+        snapshot_start = time.perf_counter()
         pre_snap = snapshot(exec_folder, policy=snap_policy)
+        pre_snapshot_sec = time.perf_counter() - snapshot_start
         audit_context["pre_snapshot"] = pre_snap
         dirty_count = sum(e["status"] != "!!" for e in pre_snap["entries"].values())
         if scene["write"] and pre_snap["is_git"] and dirty_count and not allow_dirty and not resolved_task_id:
@@ -381,6 +409,7 @@ def prepare_run(
             task_state=tstate,
             task_dir=tdir,
             issues_ledger=tissues,
+            review_session=resume_session if scene_name == "verify" else None,
             role=eff_role,
             lens=lens,
             resume=bool(resume_session),
@@ -441,6 +470,7 @@ def prepare_run(
             "snapshot_policy": snap_policy,
             "snapshot_policy_digest": policy_digest(snap_policy),
             "pre_snapshot": stored_pre_snap,
+            "pre_snapshot_sec": round(pre_snapshot_sec, 6),
             "pre_snapshot_digest": code_snapshot_digest(pre_snap),
             "mode": tstate["mode"] if tstate else None,
             "mode_version": tstate.get("mode_version", 1) if tstate else None,
@@ -701,7 +731,9 @@ def _ingest_validated(
         raise TeamError("准备记录中的快照审计策略摘要不一致，拒绝入库", 1)
     pre_snap = materialize_audit_snapshot(prep["pre_snapshot"], _audit_manifest_path(prep))
     post_ignored_index: dict[str, list[str]] = {}
+    snapshot_start = time.perf_counter()
     post_snap = snapshot(exec_folder, policy=snap_policy, out_ignored_index=post_ignored_index)
+    snapshot_sec = round(time.perf_counter() - snapshot_start + prep.get("pre_snapshot_sec", 0), 6)
     delta = diff_snapshots(pre_snap, post_snap)
     problems: list[str] = list(adapter_problems or [])
     has_adapter_problems = bool(adapter_problems)
@@ -830,6 +862,7 @@ def _ingest_validated(
                         "session_id": session_id,
                         "sandbox": sandbox or prep["engine"],
                         "elapsed_sec": round(elapsed_sec, 2),
+                        "snapshot_sec": snapshot_sec,
                         "changed_files": delta["changed_files"],
                         "schema_valid": not schema_errors,
                         "verdict": str(structured.get("verdict") or ""),
@@ -1095,6 +1128,7 @@ def _ingest_validated(
                     "session_id": session_id,
                     "sandbox": sandbox,
                     "elapsed_sec": round(elapsed_sec, 2),
+                    "snapshot_sec": snapshot_sec,
                     "changed_files": delta["changed_files"],
                     "stale_acs": stale_acs,
                     "schema_valid": not schema_errors,
@@ -1130,6 +1164,7 @@ def _ingest_validated(
                 "session_id": session_id,
                 "sandbox": sandbox,
                 "elapsed_sec": round(elapsed_sec, 2),
+                "snapshot_sec": snapshot_sec,
                 "changed_files": delta["changed_files"],
                 "stale_acs": stale_acs,
                 "schema_valid": not schema_errors,
@@ -1160,6 +1195,7 @@ def execute_cli_run(
     role: str | None = None,
     lens: str = "",
     to_member: str | None = None,
+    host: str | None = None,
     model: str | None = None,
     effort: str | None = None,
     resume_session: str | None = None,
@@ -1179,6 +1215,7 @@ def execute_cli_run(
         role=role,
         lens=lens,
         to_member=to_member,
+        host=host,
         model=model,
         effort=effort,
         resume_session=resume_session,

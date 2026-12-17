@@ -41,11 +41,14 @@ from agent_team.config import (
     config_lock_path,
     config_path,
     configure_role,
+    high_overrides,
+    migrate_config,
     data_dir,
     default_mode_policy,
     detect_host,
     load_config,
     newest_path,
+    note_member_success,
     runtime_state_path,
     save_config,
     scan_and_setup,
@@ -101,8 +104,25 @@ def _print_json(data: Any) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
-def cmd_setup(_args: argparse.Namespace) -> None:
+def cmd_setup(args: argparse.Namespace) -> None:
+    if args.migrate:
+        backup = migrate_config(args.reset_effort)
+        if backup:
+            print(f"配置已升级至 1.2，备份位于 {backup}")
+            if args.reset_effort:
+                print("已清除 high 覆盖：" + ", ".join(args.reset_effort))
+        else:
+            print("配置已是 1.2，无需迁移。")
+        return
+    if args.reset_effort:
+        raise TeamError("--reset-effort 须与 --migrate 一起使用。", 1)
     cfg, discovered, repaired = scan_and_setup()
+    if cfg["version"] == "1.1":
+        print("已保留旧版配置。可用 setup --migrate 备份并更新配置版本。")
+        overrides = high_overrides(cfg)
+        if overrides:
+            print("以下 high 会覆盖场景默认值：" + ", ".join(overrides))
+            print("仅在需要清除时追加 --reset-effort <项名>，可重复指定。")
     print(f"Agent Team {VERSION} 初始化完成（配置：{config_path()}，任务数据：{data_dir()}）")
     print("\n已发现/注册成员：")
     for name, m in cfg["members"].items():
@@ -187,6 +207,7 @@ def cmd_member(args: argparse.Namespace) -> None:
 def cmd_role(args: argparse.Namespace) -> None:
     updated = configure_role(
         args.role,
+        auto=args.auto,
         member=args.member,
         model=args.model,
         effort=args.effort,
@@ -246,6 +267,8 @@ def cmd_test(args: argparse.Namespace) -> None:
         latest = load_config(required=False)
         latest["tested"][args.member] = {"at": utc_now_iso()[:10], "answers": bool(got["answer"].strip())}
         save_config(latest)
+    if got["answer"].strip():
+        note_member_success(args.member)
     _print_json(
         {
             "member": args.member,
@@ -270,6 +293,7 @@ def cmd_prepare(args: argparse.Namespace) -> None:
         role=args.role,
         lens=args.lens or "",
         to_member=args.to,
+        host=args.me,
         model=args.model,
         effort=args.effort,
         resume_session=args.resume,
@@ -321,6 +345,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         role=args.role,
         lens=args.lens or "",
         to_member=args.to,
+        host=args.me,
         model=args.model,
         effort=args.effort,
         resume_session=args.resume,
@@ -378,6 +403,9 @@ def cmd_task(args: argparse.Namespace) -> None:
             role_ownership=ownership,
             require_independent_acceptance=args.require_acceptance,
             review_verify_budget=args.verify_budget,
+            contract_scope=args.contract_scope,
+            contract_parties=args.contract_role,
+            cross_review=args.cross_review,
         )
         st = out["state"]
         _print_json({"task_id": out["task_id"], "task_dir": out["task_dir"], "mode": st["mode"],
@@ -437,7 +465,7 @@ def cmd_task(args: argparse.Namespace) -> None:
         _print_json(res)
     elif sub == "contract":
         content = _read_arg_or_file(args.content)
-        res = update_contract(args.folder, args.task_id, content, summary=args.summary or "contract update", author_role=args.author or "PM")
+        res = update_contract(args.folder, args.task_id, content, summary=args.summary or "contract update", author_role=args.author or "PM", parties=args.contract_role)
         _print_json(res)
     elif sub == "adopt-contract":
         res = confirm_contract_adoption(args.folder, args.task_id, args.role, version=args.version)
@@ -639,7 +667,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="team.py", description="Agent Team multi-model engineering orchestrator")
     sub = p.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("setup", help="Scan local AI tools and initialize config")
+    p_setup = sub.add_parser("setup", help="Scan local AI tools and initialize config")
+    p_setup.add_argument("--migrate", action="store_true", help="Back up and migrate existing 1.1 config without scanning")
+    p_setup.add_argument("--reset-effort", action="append", default=[], help="Clear one high override during migration, e.g. roles.BE or members.codex")
 
     p_show = sub.add_parser("show", help="Show members, roles, and scenes")
     p_show.add_argument("--me", help="Explicit host agent name")
@@ -659,6 +689,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_role = sub.add_parser("role", help="Configure team role mapping")
     p_role.add_argument("role")
+    p_role.add_argument("--auto", action="store_true", help="Reset member, engine and model to role defaults, retaining effort")
     p_role.add_argument("--member")
     p_role.add_argument("--model")
     p_role.add_argument("--effort")
@@ -686,6 +717,7 @@ def build_parser() -> argparse.ArgumentParser:
         pr.add_argument("--role")
         pr.add_argument("--lens")
         pr.add_argument("--to")
+        pr.add_argument("--me", help="Host override, e.g. codex, antigravity, claude or none")
         pr.add_argument("--model")
         pr.add_argument("--effort")
         pr.add_argument("--resume")
@@ -725,6 +757,9 @@ def build_parser() -> argparse.ArgumentParser:
     ti.add_argument("--ownership-json")
     ti.add_argument("--require-acceptance", action="store_true", default=None)
     ti.add_argument("--verify-budget", type=int, default=2)
+    ti.add_argument("--contract-scope", choices=("auto", "none", "shared"), default="auto")
+    ti.add_argument("--contract-role", action="append", help="Participant, repeat for each party in shared scope")
+    ti.add_argument("--cross-review", action="store_true", help="Require independent PR and TR cross reviews")
 
     tu = tsub.add_parser("upgrade-mode", help="Upgrade a task's collaboration mode")
     tu.add_argument("folder")
@@ -768,6 +803,7 @@ def build_parser() -> argparse.ArgumentParser:
     tc.add_argument("content")
     tc.add_argument("--summary")
     tc.add_argument("--author", default="PM")
+    tc.add_argument("--contract-role", action="append", help="Require additional participants, never removes existing ones")
 
     tac = tsub.add_parser("adopt-contract")
     tac.add_argument("folder")

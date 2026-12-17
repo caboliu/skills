@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 
-VERSION = "1.1.0"
+VERSION = "1.2.1"
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 SCRIPTS_DIR = os.path.join(ROOT_DIR, "scripts")
@@ -147,7 +147,7 @@ ROLE_DESCRIPTIONS: dict[str, dict[str, str]] = {
         "default_engine": "native",
         "default_member": "antigravity-native",
         "default_model": "gemini-4-neon",
-        "default_effort": "high",
+        "default_effort": "",
         "duty": "用户沟通、需求整理、任务边界、契约协调、最终交付",
     },
     "FE": {
@@ -155,7 +155,7 @@ ROLE_DESCRIPTIONS: dict[str, dict[str, str]] = {
         "default_engine": "native",
         "default_member": "antigravity-native",
         "default_model": "gemini-4-neon",
-        "default_effort": "high",
+        "default_effort": "",
         "duty": "产品设计、UI、交互逻辑、前端开发与前端自检",
     },
     "BE": {
@@ -163,7 +163,7 @@ ROLE_DESCRIPTIONS: dict[str, dict[str, str]] = {
         "default_engine": "cli",
         "default_member": "codex",
         "default_model": "gpt-6.3-astra",
-        "default_effort": "high",
+        "default_effort": "",
         "duty": "技术架构、数据模型、核心业务规则、后端开发与测试",
     },
     "PR": {
@@ -171,7 +171,7 @@ ROLE_DESCRIPTIONS: dict[str, dict[str, str]] = {
         "default_engine": "native",
         "default_member": "antigravity-native",
         "default_model": "gemini-4-neon",
-        "default_effort": "high",
+        "default_effort": "",
         "duty": "独立新会话执行产品体验、前端质量及后端产品支持能力评审",
     },
     "TR": {
@@ -179,7 +179,7 @@ ROLE_DESCRIPTIONS: dict[str, dict[str, str]] = {
         "default_engine": "cli",
         "default_member": "codex",
         "default_model": "gpt-6.3-astra",
-        "default_effort": "high",
+        "default_effort": "",
         "duty": "独立新会话执行技术质量、数据一致性、并发安全及前端技术评审",
     },
     "QA": {
@@ -187,7 +187,7 @@ ROLE_DESCRIPTIONS: dict[str, dict[str, str]] = {
         "default_engine": "cli",
         "default_member": "codex",
         "default_model": "gpt-6.3-astra",
-        "default_effort": "high",
+        "default_effort": "",
         "duty": "全新隔离会话从原始需求与运行证据出发逐项核验业务验收标准",
     },
 }

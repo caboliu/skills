@@ -65,7 +65,7 @@ class FinalReviewTests(unittest.TestCase):
 
     def prep(self, scene="verify", role="TR", lens="tech", **kwargs):
         return bridge.prepare_run(folder=self.folder, task_text="check", task_id=self.tid, scene_name=scene,
-                                  role=role, lens=lens, to_member="antigravity-native", **kwargs)
+                                  role=role, lens=lens, to_member="antigravity-native", host="antigravity", **kwargs)
 
     def ingest(self, prep, payload, sid="tr"):
         res = bridge.ingest_run(prep, raw_answer=json.dumps(payload), session_id=sid)

@@ -170,19 +170,22 @@ def main() -> None:
             for lkey in ("required_contract_roles", "required_review_roles"):
                 if not set(reqs[low][lkey]).issubset(set(reqs[high][lkey])):
                     errors.append(f"tasks.py: mode_requirements 单调性破坏：{low}.{lkey} 非 {high}.{lkey} 子集")
-        if reqs["standard"]["require_ac"] is not True or reqs["standard"]["require_contract"] is not True or reqs["standard"]["require_independent_review"] is not True:
-            errors.append("tasks.py: standard 模式必须强制要求 AC、接口契约与独立评审")
-        if not {"FE", "BE"}.issubset(set(reqs["standard"]["required_contract_roles"])):
-            errors.append("tasks.py: standard 模式必要契约角色必须包含 FE、BE")
-        if (
-            reqs["full"]["require_ac"] is not True
-            or reqs["full"]["require_contract"] is not True
-            or reqs["full"]["require_independent_review"] is not True
-            or reqs["full"]["require_independent_acceptance"] is not True
-            or not {"PR", "TR"}.issubset(set(reqs["full"]["required_review_roles"]))
-            or not {"FE", "BE"}.issubset(set(reqs["full"]["required_contract_roles"]))
-        ):
-            errors.append("tasks.py: full 模式必须强制要求 AC、FE/BE 契约、PR/TR 双评审与独立 QA 验收")
+        for m in ("standard", "full"):
+            try:
+                local = mode_requirements(m, contract_scope="none")
+                shared = mode_requirements(m, contract_scope="shared", parties=["PM", "BE"])
+                if (local["require_contract"] or local["required_contract_roles"]
+                        or not shared["require_contract"] or set(shared["required_contract_roles"]) != {"PM", "BE"}
+                        or not reqs[m]["require_contract"] or set(reqs[m]["required_contract_roles"]) != {"FE", "BE"}):
+                    errors.append(f"{m} 未区分无接口、明确参与方与保守默认契约")
+                for req in (reqs[m], local, shared):
+                    if not req["require_ac"] or not req["require_independent_review"]:
+                        errors.append(f"{m} 缺少验收标准或独立评审")
+                    if m == "full" and (not req["require_independent_acceptance"]
+                                        or set(req["required_review_roles"]) != {"PR", "TR"}):
+                        errors.append("full 必须要求双评审和独立验收")
+            except (KeyError, TypeError, ValueError) as err:
+                errors.append(f"{m} 非法门禁结构：{err}")
 
     for rel_doc, required_tokens in (
         ("SKILL.md", ("auto", "upgrade-mode", "--mode-source", "--to")),

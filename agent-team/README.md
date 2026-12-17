@@ -8,6 +8,17 @@
 
 ---
 
+## V1.2.1 协作与配置
+
+[新版操作手册（Markdown）](docs/Agent-Team操作手册.md) · [新版操作手册（PDF）](docs/Agent-Team操作手册.pdf)
+
+1. 临时咨询或“先出方案等我确认”直接使用 ask、plan。批准后复用方案，开发方专项自检，主助手整合验证。详见 [工作流](references/workflow.md)。
+2. 建档时要求双向交叉评审加 `--cross-review`。无共享接口加 `--contract-scope none`，有上下游用 `shared`。旧任务及未明确范围的 standard/full 保留双签。详见 [契约](references/contracts.md)。
+3. 无指派的咨询、方案和单次评审优先另一模型。已建档或指定视角的评审保留专业分工。用 `--me` 指明宿主，`--to` 点名成员。推理深度跟随场景，已有显式偏好优先。复核预算按原评审角色和视角分别计算。
+4. 源码目录执行 `python scripts/sync_skill.py --target "安装目录/agent-team"` 预览，可重复指定目标。确认差异后加 `--apply` 备份、安装和校验。只同步受管文件，保留用户配置和其他文件。失败时自动回滚本次写入，遇到并发修改保留现场并提示备份位置。
+
+旧版配置先用 `setup` 查看哪些 high 会覆盖场景默认值。执行 `setup --migrate` 时先备份，只升级配置格式至 1.2。需要同时清除指定项时追加 `--reset-effort roles.BE` 等参数。用 `role PR --engine cli` 绑定 agy，`role PR --auto` 恢复自动调度。详见 [角色与调度](references/roles.md)。
+
 ## 核心特性
 
 - **单一入口，混合调度**：Antigravity 主入口下，同系 Gemini 角色（`FE` / `PR`）优先使用原生 Subagent（真只读工具隔离、零冷启动），跨模型角色（`BE` / `TR` / `QA`）通过 Python 引擎调度 Codex / Claude / ACP CLI；统一走 `prepare -> execute -> ingest` 状态机。
@@ -15,7 +26,7 @@
 - **自动选档与单向升档**：默认采用 `auto` 选档策略——用户直接描述需求即可，由 `PM` 先区分只读动作与开发风险并自动定档（`light` / `standard` / `full`，CLI 无上下文默认回退 `standard`）；执行中风险扩大时可通过 `task upgrade-mode` 单向升档，自动收紧门禁、保留历史审计与有效证据，严禁降档绕过评审或 `QA`。
 - **六类任务边界 & L1–L4 评审分层**：明确区分本次新增缺陷、需求遗漏、关联回归与无关历史问题，不把历史问题或用户原有脏改动混入本次审查。
 - **版本化接口契约**：记录契约版本演进（`v1 -> v2 -> ...`）与前后端各自采用版本，版本未对齐时完成门禁自动拦截。
-- **真只读权限与工作区保护**：
+- **分工具只读约束与工作区保护**：
   - Codex 只读评审启用原生 `-s read-only` + `--output-schema` + `--json`；
   - Claude 只读禁用写工具（`--disallowedTools Edit,Write,NotebookEdit`）；
   - ACP 客户端按策略拦截只读模式下的写入/执行/危险 Git 请求；

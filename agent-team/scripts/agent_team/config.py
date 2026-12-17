@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import glob
+from pathlib import Path
 import os
 import re
 import shutil
@@ -25,8 +26,8 @@ from .constants import (
     VALID_MODE_POLICIES,
     VALID_ROLES,
 )
-from .errors import TeamError
-from .fs_utils import file_lock, read_json, write_json_atomic
+from .errors import TeamError, say
+from .fs_utils import file_lock, read_json, retry_cooldown_seconds, write_json_atomic
 
 
 def config_path() -> str:
@@ -104,7 +105,7 @@ def default_roles_config() -> dict[str, dict[str, Any]]:
 
 def default_config() -> dict[str, Any]:
     return {
-        "version": "1.1",
+        "version": "1.2",
         "settings": {
             "default_host": "antigravity",
             "default_mode": "auto",
@@ -158,6 +159,7 @@ def load_config(required: bool = True) -> dict[str, Any]:
         if not isinstance(raw, dict):
             raise TeamError(f"配置文件必须是 JSON 对象：{path}", 1)
         cfg = default_config()
+        cfg.update({k: v for k, v in raw.items() if k not in cfg})
         cfg["version"] = raw.get("version", "1.1")
         settings = raw.get("settings", {})
         if not isinstance(settings, dict):
@@ -226,6 +228,43 @@ def detect_host(cfg: dict[str, Any], explicit: str | None = None) -> str | None:
     return cfg.get("settings", {}).get("default_host") or None
 
 
+def high_overrides(cfg: dict[str, Any]) -> list[str]:
+    return [f"{group}.{key}" for group in ("roles", "members")
+            for key, item in cfg.get(group, {}).items() if isinstance(item, dict) and item.get("effort") == "high"]
+
+
+def migrate_config(reset_effort: list[str]) -> str:
+    """Migrate only stored fields. Never run discovery or rewrite a user's tool paths."""
+    with file_lock(config_lock_path()):
+        path = Path(config_path())
+        if not path.is_file():
+            raise TeamError("没有旧配置，请先运行 setup。", 1)
+        original = path.read_bytes()
+        raw = read_json(str(path))
+        if not isinstance(raw, dict) or raw.get("version", "1.1") not in ("1.1", "1.2"):
+            raise TeamError("仅支持迁移 1.1 配置。", 1)
+        if raw.get("version") == "1.2":
+            if reset_effort:
+                raise TeamError("配置已迁移，不再重复清除推理偏好。", 1)
+            return ""
+        if any(not isinstance(raw.get(group, {}), dict) for group in ("roles", "members", "settings")):
+            raise TeamError("配置分组格式错误，请先检查旧配置。", 1)
+        invalid = set(reset_effort) - set(high_overrides(raw))
+        if invalid:
+            raise TeamError("仅可选择标记为 high 的现有项：" + ", ".join(sorted(invalid)), 1)
+        for key in reset_effort:
+            group, name = key.split(".", 1)
+            raw[group][name]["effort"] = ""
+        raw["version"] = "1.2"
+        backup = path.with_name(f"{path.name}.{time.time_ns()}.bak")
+        with backup.open("xb") as f:
+            f.write(original)
+        if backup.read_bytes() != original or path.read_bytes() != original:
+            raise TeamError("配置备份校验失败，未更新配置。", 1)
+        write_json_atomic(str(path), raw)
+        return str(backup)
+
+
 def scan_and_setup() -> tuple[dict[str, Any], list[str], list[str]]:
     """Scan local CLI tools without executing slow probes; preserve user overrides."""
     known = load_agents_registry()
@@ -244,7 +283,6 @@ def scan_and_setup() -> tuple[dict[str, Any], list[str], list[str]]:
                 "label": "Antigravity 原生 Subagent (Gemini)",
                 "short": "Gemini-Native",
                 "model": "gemini-4-neon",
-                "effort": "high",
             }
 
         for spec in known:
@@ -273,7 +311,6 @@ def scan_and_setup() -> tuple[dict[str, Any], list[str], list[str]]:
                     entry["login"] = list(spec["login"])
                 if mid == "codex":
                     entry["model"] = "gpt-6.3-astra"
-                    entry["effort"] = "high"
                 cfg["members"][mid] = entry
                 discovered.append(mid)
             else:
@@ -286,12 +323,67 @@ def scan_and_setup() -> tuple[dict[str, Any], list[str], list[str]]:
         # Migrate legacy native role configs (`engine="native", member="antigravity"`) to `antigravity-native` (closes M11!)
         for r in ("PM", "FE", "PR"):
             rcfg = cfg["roles"].get(r) or {}
-            if rcfg.get("member") == "antigravity" and (rcfg.get("engine") == "native" or "antigravity" not in cfg["members"]):
+            if rcfg.get("member") == "antigravity" and (rcfg.get("engine") == "native" or ("antigravity" not in cfg["members"] and not rcfg.get("pinned"))):
                 rcfg["engine"] = "native"
                 rcfg["member"] = "antigravity-native"
 
         save_config(cfg)
     return cfg, discovered, repaired
+
+
+def cli_unavailable(cfg: dict[str, Any], key: str, failed: dict[str, Any], *, force: bool = False) -> str:
+    entry = cfg["members"].get(key, {})
+    cmd = entry.get("cmd") or []
+    if (not cmd or entry.get("kind") == "native"
+            or not (shutil.which(cmd[0]) or newest_path(cmd[0]))):
+        return f"成员 {key} 的 CLI 不可用，请检查安装路径并运行 setup。"
+    if force:
+        return ""
+    if (cfg.get("tested", {}).get(key) or {}).get("answers") is False:
+        return f"成员 {key} 上次探测失败，请先用 test 重新验证。"
+    recent = failed.get(key)
+    if recent:
+        elapsed = time.time() - float(recent.get("at", 0))
+        if 0 <= elapsed < retry_cooldown_seconds():
+            return f"成员 {key} 在 {int(elapsed)} 秒前刚失败，已触发防重试冷却，请稍后重试。"
+    return ""
+
+
+def select_member(cfg: dict[str, Any], scene: dict[str, Any], role: str, *,
+                  host: str | None, explicit: str | None, resume: str | None,
+                  model: str | None, explicit_role: bool, solo_review: bool = False,
+                  failed: dict[str, Any] | None = None, force: bool = False) -> str | None:
+    """Keep assigned roles and sessions. Only unassigned one-shot requests prefer another provider."""
+    if explicit:
+        return explicit
+    members = cfg["members"]
+    rc = cfg["roles"].get(role, {})
+    default = ROLE_DESCRIPTIONS.get(role, {})
+    name = rc.get("member")
+    # Older role --engine cli saved the flag but left the native member in place.
+    if name == "antigravity-native" and rc.get("engine") == "cli" and not resume:
+        return "antigravity"
+    if (name in ("antigravity-native", "antigravity") and rc.get("engine") == "native"
+            and host and host != "antigravity"):
+        if resume or rc.get("pinned") or default.get("default_member") != "antigravity-native":
+            raise TeamError("当前宿主无法执行绑定的原生角色，请在原宿主续聊，或用 role <角色> --auto 恢复自动调度。", 1)
+        if members.get("antigravity", {}).get("kind") != "agy":
+            raise TeamError("当前宿主需要 agy CLI，请安装后运行 setup 或指定 --to。", 1)
+        return "antigravity"
+    if (not host or resume or explicit_role or model
+            or (scene["id"] not in ("ask", "plan") and not solo_review)
+            or rc.get("pinned") or name != default.get("default_member")
+            or rc.get("model") not in ("", None, default.get("default_model"))):
+        return None
+
+    partner = "antigravity" if host == "codex" else "codex"
+    host_kind = "agy" if host == "antigravity" else host
+    for key in dict.fromkeys([partner, *scene["prefer"], *members]):
+        if (key != host and members.get(key, {}).get("kind") != host_kind
+                and not cli_unavailable(cfg, key, failed or {}, force=force)):
+            return key
+    say("没有可用的异模型成员，将按默认角色调度，本次不能保证跨模型。")
+    return None
 
 
 def resolve_role_target(
@@ -317,10 +409,7 @@ def resolve_role_target(
     ):
         member = "antigravity-native"
     if member not in cfg["members"]:
-        if member == "antigravity" and "antigravity-native" in cfg["members"] and role_cfg.get("engine") == "native":
-            member = "antigravity-native"
-        else:
-            raise TeamError(f"成员 {member!r} 不存在，现有：{', '.join(cfg['members'])}", 1)
+        raise TeamError(f"成员 {member!r} 不存在，现有：{', '.join(cfg['members'])}", 1)
 
     m_cfg = cfg["members"][member]
     engine = "native" if m_cfg.get("kind") == "native" else "cli"
@@ -394,12 +483,15 @@ def configure_role(
     model: str | None = None,
     effort: str | None = None,
     engine: str | None = None,
+    auto: bool = False,
 ) -> dict[str, Any]:
     role_key = role.upper()
     if role_key not in VALID_ROLES:
         raise TeamError(f"未知角色 {role!r}，可选：{', '.join(VALID_ROLES)}", 1)
     if effort and effort != "default" and effort not in VALID_EFFORTS:
         raise TeamError(f"推理深度非法：{effort!r}", 1)
+    if auto and (member or engine or model is not None):
+        raise TeamError("--auto 不能同时指定成员、引擎或模型。", 1)
     if engine and engine not in ("native", "cli"):
         raise TeamError(f"调度引擎非法：{engine!r}（可选：native, cli）", 1)
     with file_lock(config_lock_path()):
@@ -407,11 +499,24 @@ def configure_role(
         if member and member not in cfg["members"]:
             raise TeamError(f"成员 {member!r} 不存在，现有：{', '.join(cfg['members'])}", 1)
         rc = cfg["roles"][role_key]
-        if member:
-            rc["member"] = member
-            rc["engine"] = "native" if cfg["members"][member].get("kind") == "native" else (engine or "cli")
-        elif engine:
-            rc["engine"] = engine
+        if auto:
+            defaults = default_roles_config()[role_key]
+            rc.update({k: defaults[k] for k in ("member", "engine", "model")})
+            rc.pop("pinned", None)
+        if member or engine:
+            chosen = member or rc["member"]
+            if not member and chosen in ("antigravity", "antigravity-native"):
+                chosen = "antigravity-native" if engine == "native" else "antigravity"
+            if chosen not in cfg["members"]:
+                raise TeamError(f"未安装 {chosen}，请先运行 setup。", 1)
+            actual = "native" if cfg["members"][chosen].get("kind") == "native" else "cli"
+            if engine and engine != actual:
+                raise TeamError(f"成员 {chosen} 不支持 {engine} 引擎。", 1)
+            if chosen != rc.get("member") and model is None:
+                same_family = {chosen, rc.get("member")} == {"antigravity", "antigravity-native"}
+                if not same_family or rc.get("model") == ROLE_DESCRIPTIONS[role_key]["default_model"]:
+                    rc["model"] = ""
+            rc.update(member=chosen, engine=actual, pinned=True)
         if model is not None:
             rc["model"] = "" if model == "default" else model
         if effort is not None:

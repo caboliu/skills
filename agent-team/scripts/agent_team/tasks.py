@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -24,6 +25,7 @@ from .constants import (
     TASK_EXCEPTION_STATES,
     TASK_ID_RE,
     TASK_PHASES,
+    VALID_LENSES,
     VALID_MODE_POLICIES,
     VALID_MODES,
     VALID_ROLES,
@@ -575,6 +577,10 @@ def save_task(
     if state.get("state") in ("completed", "blocked"):
         gate = prechecked_gate if prechecked_gate is not None else evaluate_completion(state, state.get("issues_ledger") or {})
         _demote_completed_if_gate_fails(state, gate)
+    if state["state"] == "completed":
+        state.setdefault("completed_at", state["updated_at"])
+    else:
+        state.pop("completed_at", None)
     write_json_atomic(os.path.join(tdir, "state.json"), state)
     # Keep standalone issues.json synchronized as a non-authoritative human-readable mirror.
     # Never raise after authoritative state.json has already committed (prevents misleading caller retries).
@@ -712,14 +718,23 @@ def resolve_task_mode(
     return requested, {"requested": requested, "source": source, "reason": reason or f"{source} 选择 {requested}"}
 
 
-def mode_requirements(mode: str) -> dict[str, Any]:
+def mode_requirements(mode: str, *, contract_scope: str = "auto",
+                      parties: list[str] | None = None) -> dict[str, Any]:
     if mode not in VALID_MODES:
         raise TeamError(f"任务实际协作模式非法：{mode!r}", 1)
     standard = MODE_RANK[mode] >= MODE_RANK["standard"]
+    if contract_scope not in ("auto", "none", "shared"):
+        raise TeamError("契约范围必须为 auto、none 或 shared", 1)
+    if parties is not None and contract_scope != "shared":
+        raise TeamError("仅 shared 可指定契约参与方", 1)
+    required = contract_scope == "shared" or (contract_scope == "auto" and standard)
+    signers = _roles(["FE", "BE"] if parties is None else parties, VALID_ROLES) if required else []
+    if required and len(signers) < 2:
+        raise TeamError("共享契约至少需要两个不同的参与角色", 1)
     return {
         "require_ac": standard,
-        "require_contract": standard,
-        "required_contract_roles": ["FE", "BE"] if standard else [],
+        "require_contract": required,
+        "required_contract_roles": signers,
         "require_independent_review": standard,
         "required_review_roles": ["PR", "TR"] if mode == "full" else [],
         "require_independent_acceptance": mode == "full",
@@ -735,7 +750,8 @@ def _roles(values: list[str], allowed: tuple[str, ...] | frozenset[str]) -> list
 def effective_requirements(state: dict[str, Any]) -> dict[str, Any]:
     """Combine the highest mode reached with stricter task-specific requirements."""
     mode = state.get("mode")
-    req = mode_requirements(mode)
+    if mode not in VALID_MODES:
+        raise TeamError("任务模式非法", 1)
     history = state.get("mode_history", [])
     if not isinstance(history, list):
         raise TeamError("mode_history 必须为列表", 1)
@@ -744,13 +760,19 @@ def effective_requirements(state: dict[str, Any]) -> dict[str, Any]:
             raise TeamError("协作模式历史记录非法", 1)
         if MODE_RANK[event["to"]] > MODE_RANK[mode]:
             mode = event["to"]
-            req = mode_requirements(mode)
     contract = state.get("contract") or {}
+    scope = state.get("contract_scope", "auto")
+    if scope == "none" and (contract.get("version") or contract.get("history") or contract.get("required")):
+        raise TeamError("已启用的契约不能降为 none", 1)
+    req = mode_requirements(mode, contract_scope=scope, parties=state.get("contract_parties"))
     rc = state.get("review_control") or {}
     contract_roles = _roles(contract.get("required_roles", []), VALID_ROLES)
     reviewers = _roles(rc.get("required_review_roles", []), ALLOWED_VERIFIER_ROLES)
+    if state.get("cross_review"):
+        req["required_review_roles"] = ["PR", "TR"]
+        req["require_independent_review"] = True
     # Full requires two distinct independent roles. A valid custom pair can replace PR/TR.
-    if len(reviewers) >= 2:
+    if len(reviewers) >= 2 and not state.get("cross_review"):
         req["required_review_roles"] = []
     req["required_review_roles"] = list(dict.fromkeys(reviewers + req["required_review_roles"]))
     req["required_contract_roles"] = list(dict.fromkeys(contract_roles + req["required_contract_roles"]))
@@ -827,12 +849,21 @@ def init_task(
     authorized_actions: list[str] | None = None,
     require_independent_acceptance: bool | None = None,
     required_contract_roles: list[str] | None = None,
+    contract_scope: str = "auto",
+    contract_parties: list[str] | None = None,
+    cross_review: bool = False,
     required_review_roles: list[str] | None = None,
     review_verify_budget: int = DEFAULT_REVIEW_VERIFY_BUDGET,
 ) -> dict[str, Any]:
     mode, selection = resolve_task_mode(mode, mode_source=mode_source, mode_reason=mode_reason)
     req_rev_roles = _roles([] if required_review_roles is None else required_review_roles, ALLOWED_VERIFIER_ROLES)
     req_contract_roles = _roles([] if required_contract_roles is None else required_contract_roles, VALID_ROLES)
+
+    initial = mode_requirements(mode, contract_scope=contract_scope, parties=contract_parties)
+    if contract_scope == "none" and req_contract_roles:
+        raise TeamError("无法同时指定 none 和必要契约角色", 1)
+    if type(cross_review) is not bool or type(review_verify_budget) is not int or review_verify_budget < 1:
+        raise TeamError("交叉评审标记须为布尔值，复核预算须为正整数", 1)
 
     # Establish the shared lock file before a newly created task can be previewed.
     if not os.path.exists(dir_leases_lock_path()):
@@ -891,6 +922,9 @@ def init_task(
             "latest_snapshot": baseline["snapshot"],
             "latest_snapshot_digest": baseline["snapshot_digest"],
             "code_change_seq": 0,
+            "contract_scope": contract_scope,
+            "contract_parties": initial["required_contract_roles"] if contract_scope == "shared" else None,
+            "cross_review": cross_review,
             "contract": {
                 "version": 0,
                 "history": [],
@@ -926,7 +960,7 @@ def init_task(
             "metrics": {
                 "total_runs": 0,
                 "total_elapsed_sec": 0.0,
-                "rework_cycles": 0,
+                "fixes_submitted": 0,
                 "first_pass_review": None,
             },
         }
@@ -977,7 +1011,7 @@ def render_brief_markdown(task_id: str, title: str, requirement: str, state: dic
             scope = ", ".join(ac["watch_scope"]) or "全量"
             lines.append(f"| {ac_id} | {ac['scenario']} | {ac['expected']} | `{scope}` |")
     else:
-        lines.append("- （尚未登记具体 AC，请在编码前补充）")
+        lines.append("- 轻量任务按需求核验。" if state["mode"] == "light" else "- 尚未登记 AC，请在编码前补充。")
     lines.append("")
     return "\n".join(lines)
 
@@ -1448,6 +1482,7 @@ def update_requirement(folder: str, task_id: str, new_requirement: str, summary:
         rc["verify_verdicts_by_role"] = {}
         rc["latest_verify_verdict"] = ""
         rc["verify_rounds"] = 0
+        rc.pop("verify_counts", None)
         rc["processed_verify_runs"] = []
         rc["review_snapshots_by_role"] = {}
         rc["review_snapshots_by_session"] = {}
@@ -1726,10 +1761,21 @@ def set_task_state(folder: str, task_id: str, new_state: str, note: str = "") ->
         return dict(state)
 
 
-def update_contract(folder: str, task_id: str, content: str, summary: str, author_role: str = "PM") -> dict[str, Any]:
+def update_contract(folder: str, task_id: str, content: str, summary: str, author_role: str = "PM",
+                    *, parties: list[str] | None = None) -> dict[str, Any]:
     """Bump contract version under lock, record history, and mark old-contract ACs as stale."""
     with locked_task(folder, task_id) as (tdir, state, _):
         c = state["contract"]
+        if not content.strip():
+            raise TeamError("契约内容不可为空", 1)
+        if parties is not None or state.get("contract_scope") == "none" or (
+            state["mode"] == "light" and state.get("contract_scope", "auto") == "auto"
+        ):
+            existing = effective_requirements(state)["required_contract_roles"]
+            signers = list(dict.fromkeys(existing + _roles(parties if parties is not None else ["FE", "BE"], VALID_ROLES)))
+            mode_requirements(state["mode"], contract_scope="shared", parties=signers)
+            state.update(contract_scope="shared", contract_parties=signers)
+            _apply_mode_requirements(state)
         new_ver = int(c.get("version", 0)) + 1
         c["version"] = new_ver
         c.setdefault("history", []).append(
@@ -2318,6 +2364,9 @@ def update_issue_status(
                     raise TeamError("用户豁免或判定阻塞问题为误报/范围外时，必须填写 `--note` 说明依据。", 1)
 
         prev_status = issue.get("status")
+        if status == "fixed_pending_verify" and prev_status != "fixed_pending_verify":
+            metrics = state.setdefault("metrics", {})
+            metrics["fixes_submitted"] = int(metrics.get("fixes_submitted", 0)) + 1
         if status == "reopened" or (status == "fixed_pending_verify" and prev_status != "fixed_pending_verify"):
             issue["fix_cycle"] = int(issue.get("fix_cycle", 0)) + 1
         issue["status"] = status
@@ -2345,6 +2394,18 @@ def update_issue_status(
         return dict(issue)
 
 
+def verify_usage(rc: dict[str, Any], role: str, lens: str) -> int:
+    """Count unattributed legacy rounds against every scope, never reset on a new session."""
+    if lens and lens not in VALID_LENSES:
+        raise TeamError(f"未知复核视角：{lens}", 1)
+    known = review_sessions_by_lens(rc)
+    if any(k.startswith(role + ":") for k in known) and f"{role}:{lens or 'default'}" not in known:
+        raise TeamError("复核视角未在该角色原评审中登记", 1)
+    counts = rc.get("verify_counts", {})
+    legacy = max(0, int(rc.get("verify_rounds", 0)) - sum(counts.values()))
+    return legacy + counts.get(f"{role}:{lens or 'default'}", 0)
+
+
 def apply_verify_results_unlocked(
     state: dict[str, Any],
     ledger: dict[str, Any],
@@ -2362,10 +2423,20 @@ def apply_verify_results_unlocked(
     vsess = _norm_session_id(verifier_session)
     rc = state["review_control"]
     budget = int(rc.get("verify_budget", DEFAULT_REVIEW_VERIFY_BUDGET))
+    lens = lens.strip().lower()
+    if not lens:
+        choices = [k.split(":", 1)[1] for k in review_sessions_by_lens(rc) if k.startswith(vrole + ":")]
+        if len(choices) == 1 and choices[0] != "default":
+            lens = choices[0]
 
     # Top-level run_id idempotency FIRST (before identity check & budget check, closes M-02 & M-03!)
     processed_verify = rc.setdefault("processed_verify_runs", [])
     if source_run_id and source_run_id in processed_verify:
+        try:
+            used = verify_usage(rc, vrole, lens)
+        except TeamError:
+            # A replay may lack its original lens. Never spend another round or reject an old run.
+            used = int(rc.get("verify_rounds", 0))
         return {
             "verdict": str(rc.get("latest_verify_verdict") or ""),
             "duplicate_run_ignored": True,
@@ -2374,10 +2445,11 @@ def apply_verify_results_unlocked(
             "deadlocks": [],
             "verify_rounds": int(rc.get("verify_rounds", 0)),
             "verify_budget": budget,
-            "budget_reached": int(rc.get("verify_rounds", 0)) >= budget,
+            "budget_reached": used >= budget,
             "new_issues": {"added_active": [], "deferred_or_out_of_scope": [], "duplicate_candidates": []},
         }
 
+    used = verify_usage(rc, vrole, lens)
     # Block developer role, blank/whitespace/synthetic session ID, or historical dev session!
     identity_error = _review_identity_error(state, vrole, vsess, "verify")
     if vrole not in ALLOWED_VERIFIER_ROLES or identity_error:
@@ -2405,15 +2477,15 @@ def apply_verify_results_unlocked(
             "deadlocks": [],
             "verify_rounds": int(rc.get("verify_rounds", 0)),
             "verify_budget": budget,
-            "budget_reached": int(rc.get("verify_rounds", 0)) >= budget,
+            "budget_reached": used >= budget,
             "new_issues": {"added_active": [], "deferred_or_out_of_scope": [], "duplicate_candidates": []},
         }
 
     # Lock-protected verify budget check (closes M-01 concurrent budget race!)
-    if not force and int(rc.get("verify_rounds", 0)) >= budget:
+    if not force and used >= budget:
         if source_run_id:
             processed_verify.append(source_run_id)
-        reason = f"已达针对性复核预算上限（{rc.get('verify_rounds', 0)}/{budget}），拒绝并发超额复核入库"
+        reason = f"已达针对性复核预算上限（{used}/{budget}），拒绝并发超额复核入库"
         return {
             "verdict": "blocked",
             "rejected_reason": reason,
@@ -2463,7 +2535,8 @@ def apply_verify_results_unlocked(
 
     rc["verify_rounds"] = int(rc.get("verify_rounds", 0)) + 1
     rc["latest_verify_verdict"] = str(verify_payload.get("verdict") or "")
-    state["metrics"]["rework_cycles"] = int(state["metrics"].get("rework_cycles", 0)) + 1
+    counts = rc.setdefault("verify_counts", {})
+    counts[verify_key] = counts.get(verify_key, 0) + 1
 
     # Two-pass grouping of checked_issues: detect duplicate/contradictory issue entries in the same verify run (closes H-02!)
     rows_by_issue: dict[str, list[dict[str, Any]]] = {}
@@ -2480,7 +2553,7 @@ def apply_verify_results_unlocked(
         if prepared_cycles is not None and prepared_cycles.get(iid) != cur_fix_cycle:
             rejected_closures.append(f"{iid}: 准备后修复轮次已变化，请重新复核")
             continue
-        if prepared_cycles is not None and issue.get("source_lens") and issue["source_lens"] != lens:
+        if issue.get("source_lens") and issue["source_lens"] != lens:
             rejected_closures.append(f"{iid}: 复核视角与原问题不一致")
             continue
         if len(chk_rows) > 1:
@@ -2582,7 +2655,7 @@ def apply_verify_results_unlocked(
         source_run_id=source_run_id,
         source_lens=lens,
     )
-    budget_reached = rc["verify_rounds"] >= budget
+    budget_reached = used + 1 >= budget
     return {
         "verdict": rc["latest_verify_verdict"],
         "updated_issues": updated,
@@ -2591,6 +2664,7 @@ def apply_verify_results_unlocked(
         "verify_rounds": rc["verify_rounds"],
         "verify_budget": budget,
         "budget_reached": budget_reached,
+        "scope_rounds": used + 1,
         "new_issues": new_ingested,
     }
 
@@ -2603,6 +2677,7 @@ def apply_verify_results(
     verifier_session: str,
     verify_payload: dict[str, Any],
     source_run_id: str = "",
+    lens: str = "",
 ) -> dict[str, Any]:
     with locked_task(folder, task_id) as (tdir, state, ledger):
         res = apply_verify_results_unlocked(
@@ -2612,6 +2687,7 @@ def apply_verify_results(
             verifier_session=verifier_session,
             verify_payload=verify_payload,
             source_run_id=source_run_id,
+            lens=lens,
         )
         save_task(tdir, state, ledger)
         return res
@@ -2975,6 +3051,9 @@ def evaluate_completion(state: dict[str, Any], ledger: dict[str, Any]) -> dict[s
         else:
             adopted = contract.get("adopted_by") or {}
             req_roles = req["required_contract_roles"]
+            # Older light tasks could activate a contract without recording its parties.
+            if len(req_roles) < 2:
+                req_roles = list(dict.fromkeys([*req_roles, "FE", "BE"]))
             missing_roles = [r for r in req_roles if r not in adopted]
             if missing_roles:
                 blockers.append(f"以下角色尚未确认接口契约 v{c_ver}：{', '.join(missing_roles)}")
@@ -3026,6 +3105,13 @@ def evaluate_completion(state: dict[str, Any], ledger: dict[str, Any]) -> dict[s
                     blockers.append(f"独立评审角色 {rkey} 复用了历史开发会话（{r_sess}），违反开发与评审分离原则")
                 else:
                     role_sessions.setdefault(r_role, set()).add(r_sess)
+            if state.get("cross_review"):
+                for role in ("PR", "TR"):
+                    key = f"{role}:cross"
+                    cross = (rc.get("review_records") or {}).get(key) or {}
+                    if (not done_reviews.get(key) or cross.get("status") not in ("valid", "needs_verify")
+                            or cross.get("session_id") != done_reviews[key]):
+                        blockers.append(f"尚未完成 {role} 独立交叉评审")
             req_rev_roles = req["required_review_roles"]
             missing_rev = [r for r in req_rev_roles if r not in role_sessions]
             if missing_rev:
@@ -3268,7 +3354,18 @@ def render_delivery_report(folder: str, task_id: str) -> str:
         lines.append(f"| 范围外历史问题 | {len(legacy)} | 0 | {len(legacy)} |")
 
         s = gate["summary"]
+        end = state.get("completed_at") or (state.get("updated_at") if state["state"] == "completed" else utc_now_iso())
+        try:
+            wall = str(int((datetime.fromisoformat(end) - datetime.fromisoformat(state["created_at"])).total_seconds()))
+        except (KeyError, TypeError, ValueError):
+            wall = "未知"
+        runs = state.get("role_runs", [])
+        cli_seconds = sum(run.get("elapsed_sec", 0) for run in runs if run.get("engine") == "cli")
+        snap_seconds = sum(run.get("snapshot_sec", 0) for run in runs)
+        coverage = sum("snapshot_sec" in run for run in runs)
         lines += [
+            "", "## 耗时（秒）",
+            f"任务经过 {wall}（含等待），外部 CLI 累计 {cli_seconds:.2f}，调用前后审计快照累计 {snap_seconds:.3f}（覆盖 {coverage}/{len(runs)} 次）。并行耗时不相加计算任务时长。",
             "",
             "## 验收覆盖",
             "| 指标 | 数量 |",
@@ -3281,7 +3378,8 @@ def render_delivery_report(folder: str, task_id: str) -> str:
             f"| 证据无效 | {s['ac_evidence_invalid']} |",
             f"| 需求版本 | v{s['requirement_version']} |",
             f"| 接口契约版本 | v{s['contract_version']} |",
-            f"| 针对性复核轮次 | {s['verify_rounds']} |",
+            f"| 针对性复核总次数 | {s['verify_rounds']} |",
+            f"| 提交修复的问题次数 | {state.get('metrics', {}).get('fixes_submitted', '未记录')} |",
         ]
 
         if gate["blockers"]:
